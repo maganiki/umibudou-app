@@ -10,6 +10,8 @@ const PUBLIC_PATHS = [
   '/api/public',   // 客側：予約申し込み・問診票提出API
   '/_next',
   '/favicon',
+  '/models/fish/', // おさかな図鑑の判定モデル（静的ファイル）
+  '/ort/',          // おさかな図鑑の判定に使う実行用ファイル（静的ファイル）
 ]
 
 function isPublic(pathname: string): boolean {
