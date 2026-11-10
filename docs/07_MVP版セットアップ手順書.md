@@ -25,7 +25,7 @@
 
 ## 2. 前提条件
 
-- **Node.js 18.17 以上**（`node -v` で確認）
+- **Node.js 24 LTS**（`node -v` と `.nvmrc` で確認。CI・本番も24系に統一）
 - **Git**
 
 ---
@@ -96,20 +96,34 @@ GOOGLE_SPREADSHEET_ID=your_spreadsheet_id
 - サービスアカウントの作成手順・シート構成は [03_基本設計書_DB設計編.md](03_基本設計書_DB設計編.md) を参照
 - 未設定の間は自動的にローカル保存（`data/*.json`）にフォールバックします
 
+## 6. 予約受付メール（任意）
+
+申込者への受付完了メールを有効にする場合は、Resendで送信ドメインを認証し、次の環境変数を設定します。
+
+```env
+RESEND_API_KEY=re_xxxxxxxxxxxxxxxxxxxxxxxxx
+RESEND_FROM_EMAIL="海ぶどうギャング <noreply@example.com>"
+CRON_SECRET=ランダムな長い文字列
+```
+
+Google Sheets構成では、設定後にスタッフ認証済みで `POST /api/setup` を実行し、「予約受付メール」シートを追加します。`POST /api/cron/reservation-emails` を外部スケジューラーから `Authorization: Bearer ${CRON_SECRET}` 付きで定期実行してください。
+
+送信失敗はOutboxへ記録し、最大12回まで指数バックオフで自動再送します。12回失敗した場合はデッドレター化され、`POST /api/reservations/email-retry` に予約IDを渡して手動再送できます。
+
 ---
 
-## 6. トラブルシューティング
+## 7. トラブルシューティング
 
 | 症状 | 対処 |
 |------|------|
-| `npm run dev` でエラー | Node.js のバージョンを確認（18.17 以上必須）。`node_modules` を削除して `npm install` をやり直す |
+| `npm run dev` でエラー | Node.js のバージョンを確認（24 LTS必須）。`npm ci` で固定済み依存を入れ直す |
 | ログインできない | `.env.local` の `STAFF_CREDENTIALS` の書式（`メール:パスワード`）を確認し、サーバーを再起動 |
 | ポート 3000 が使用中 | `npm run dev -- -p 3001` で別ポートを指定 |
 | 画面にデータが出ない | Sheets 未設定なら正常（モックデータ＋ `data/*.json` 保存で動作）。`data/` フォルダの中身を確認 |
 
 ---
 
-## 7. 関連ドキュメント
+## 8. 関連ドキュメント
 
 - [00_GitHub初心者ガイド.md](00_GitHub初心者ガイド.md) — Git / GitHub が初めての人向け
 - [01_要件定義書.md](01_要件定義書.md)

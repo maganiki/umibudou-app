@@ -1,4 +1,4 @@
-import { it, expect, vi, beforeEach } from 'vitest'
+import { it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { NextRequest } from 'next/server'
 import { RateLimitedError } from '../withRetry'
 import { MSG } from '../messages'
@@ -8,7 +8,7 @@ const mock = vi.hoisted(() => ({
   createReservation: vi.fn(),
   patchReservation: vi.fn(),
 }))
-vi.mock('@/lib/dataStore', () => ({ store: { getReservations: mock.getReservations } }))
+vi.mock('@/lib/dataStore', () => ({ store: { getReservations: mock.getReservations }, USES_SHEETS_STORE: false }))
 vi.mock('@/lib/session', () => ({
   SESSION_COOKIE: 'odp_session',
   verifySessionToken: async (token: string) => token === 'staff-session' ? { email: 'staff@example.com' } : null,
@@ -18,6 +18,7 @@ vi.mock('@/lib/reservations', () => ({
   createReservation: mock.createReservation,
   patchReservation: mock.patchReservation,
   ReservationConflictError: class ReservationConflictError extends Error {},
+  ReservationIdempotencyConflictError: class ReservationIdempotencyConflictError extends Error {},
 }))
 
 import { GET, POST, PATCH } from '../../app/api/reservations/route'
@@ -43,11 +44,13 @@ const validBooking = {
 const limited = () => new RateLimitedError('Sheets API rate limited')
 
 beforeEach(() => {
+  vi.stubEnv('SESSION_SECRET', 'test-only-session-secret')
   vi.spyOn(console, 'error').mockImplementation(() => undefined)
   mock.getReservations.mockReset()
   mock.createReservation.mockReset()
   mock.patchReservation.mockReset()
 })
+afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks() })
 
 it('MSG-17の文言は設計書どおり', () => {
   expect(MSG.RATE_LIMITED).toBe('通信が集中しています。しばらく経ってから再度お試しください。')
@@ -99,7 +102,7 @@ it('公開予約(POST /api/public/bookings): API制限が続く場合は503とMS
   const res = await publicBooking(
     new NextRequest('http://localhost/api/public/bookings', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', 'Idempotency-Key': 'rate-limit-test-1' },
       body: JSON.stringify(validBooking),
     })
   )

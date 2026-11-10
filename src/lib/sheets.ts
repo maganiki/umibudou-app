@@ -2,6 +2,7 @@ import { google } from 'googleapis'
 import type {
   Reservation,
   ReservationInput,
+  ReservationEmail,
   QuestionnaireData,
   Customer,
   RosterEntry,
@@ -17,6 +18,7 @@ import {
 } from './storeSchema'
 import { withStoreWriteLock } from './storeLock'
 import { withRetry } from './withRetry'
+import { invalidateReadCache, reserveSharedSheetsReadSlot } from './readCache'
 import { matchesCustomer } from './customerSearch'
 import { matchesQuestionnaire, nextQuestionnaireId } from './questionnaireUtils'
 import { normalizeReservationInput, normalizeReservationPatch } from './reservationNormalization'
@@ -43,9 +45,18 @@ const names: Record<StoreKind, string> = {
   QUESTIONNAIRES: '問診票',
   CUSTOMERS: '顧客台帳',
   ROSTER: '名簿',
+  RESERVATION_EMAILS: '予約受付メール',
 }
 const spreadsheetId = () => process.env.GOOGLE_SPREADSHEET_ID!
 const quote = (name: string) => `'${name.replace(/'/g, "''")}'`
+/** 書込（成否を問わず）の後は一覧用読取キャッシュを無効化する（Issue #68）。 */
+async function invalidatingReads<T>(write: () => Promise<T>): Promise<T> {
+  try {
+    return await write()
+  } finally {
+    invalidateReadCache()
+  }
+}
 function client() {
   const auth = new google.auth.GoogleAuth({
     credentials: {
@@ -157,6 +168,7 @@ async function getSheetTable(sheetName: string, timeoutMs?: number): Promise<She
     spreadsheetId: spreadsheetId(),
     range: quoteSheetName(sheetName),
   }
+  await reserveSharedSheetsReadSlot()
   const res = timeoutMs
     ? await sheets.spreadsheets.values.get(params, { timeout: timeoutMs })
     : await sheets.spreadsheets.values.get(params)
@@ -171,12 +183,13 @@ export async function getSheetValues(
 ): Promise<string[][]> {
   // API制限(429)で拒否された呼び出しだけを指数バックオフで再送する（詳細設計書 2-5-1）。
   // 拒否された呼び出しは未処理なので再送しても二重登録にならない。
-  const r = await withRetry(() =>
-    client().spreadsheets.values.get({
+  const r = await withRetry(async () => {
+    await reserveSharedSheetsReadSlot()
+    return client().spreadsheets.values.get({
       spreadsheetId: id,
       range: quote(sheetName),
     })
-  )
+  })
   return (r.data.values ?? []).map((row) => row.map((v) => String(v ?? '')))
 }
 /** オブジェクトを実ヘッダー順で末尾に追加する。 */
@@ -307,7 +320,7 @@ export async function upsertSheetProjection(
     projection[key] = value === undefined || value === null ? '' : value
   }
 
-  await withStoreWriteLock(async () => {
+  await withStoreWriteLock(() => invalidatingReads(async () => {
     // Fail closed on an unmigrated sheet before applying an outbox projection.
     await snapshot(kind, true)
     const { headers, rows } = await getSheetTable(config.sheetName, options.timeoutMs)
@@ -320,7 +333,7 @@ export async function upsertSheetProjection(
     } else {
       await appendObject(config.sheetName, projection, options.timeoutMs)
     }
-  })
+  }))
 }
 
 // ─── 予約 ─────────────────────────────────────────────────────
@@ -341,6 +354,46 @@ export async function addReservation(data: ReservationInput): Promise<Reservatio
   }
   await add('RESERVATIONS', reservation)
   return reservation
+}
+
+/**
+ * 複数予約を1回の読取・1回の追記でまとめて登録する（OTA-CSV取込用）。
+ * 1件ずつ追加すると行数×2回のAPI呼出しになり、読取枠（既定60回/分）を超えるため。
+ * 既存IDと重複する行が1件でもあれば何も書き込まない。
+ */
+export async function addReservations(list: ReservationInput[]): Promise<Reservation[]> {
+  const reservations = list.map((data) => {
+    const normalized = normalizeReservationInput(data)
+    return {
+      ...normalized,
+      legacyTime: normalized.legacyTime ?? normalized.time,
+      legacyChannel: normalized.legacyChannel ?? normalized.channel,
+      questionnaireToken: normalized.questionnaireToken ?? createReservationQuestionnaireToken(),
+      questionnaireTokenExpiresAt: normalized.questionnaireTokenExpiresAt ??
+        questionnaireTokenExpiryForDiveDate(normalized.diveDate),
+    }
+  })
+  if (reservations.length === 0) return []
+  await withStoreWriteLock(async () => {
+    const s = await snapshot('RESERVATIONS', true)
+    const existing = new Set(s.data.map((r) => r.id))
+    const ids = reservations.map((r) => r.id)
+    const duplicate = ids.find((id, index) => existing.has(id) || ids.indexOf(id) !== index)
+    if (duplicate) throw new Error(`ID ${duplicate} は登録済みです`)
+    await withRetry(() =>
+      client().spreadsheets.values.append({
+        spreadsheetId: spreadsheetId(),
+        range: `${quote(names.RESERVATIONS)}!A1`,
+        valueInputOption: 'RAW',
+        insertDataOption: 'INSERT_ROWS',
+        requestBody: {
+          values: reservations.map((v) =>
+            s.headers.map((h) => cell((v as unknown as RecordValue)[h]))),
+        },
+      })
+    )
+  })
+  return reservations
 }
 
 export async function updateReservation(id: string, data: ReservationInput): Promise<void> {
@@ -458,6 +511,10 @@ export async function updateCustomer(id: string, data: Partial<Customer>): Promi
  * 初回セットアップ時またはスキーマ更新後に実行（/api/setup エンドポイント経由）。
  */
 export async function initializeSheetsByAppendingMissingHeaders(): Promise<void> {
+  return invalidatingReads(appendMissingHeaders)
+}
+
+async function appendMissingHeaders(): Promise<void> {
   for (const [sheetName, headers] of [
     [SHEET.RESERVATIONS, HEADERS.RESERVATIONS],
     [SHEET.QUESTIONNAIRES, HEADERS.QUESTIONNAIRES],
@@ -481,7 +538,7 @@ export async function initializeSheetsByAppendingMissingHeaders(): Promise<void>
 }
 
 async function add<T extends { id: string }>(kind: StoreKind, v: T) {
-  return withStoreWriteLock(async () => {
+  return withStoreWriteLock(() => invalidatingReads(async () => {
     const s = await snapshot(kind, true)
     if (s.data.some((r) => r.id === v.id))
       throw new Error(`ID ${v.id} は登録済みです`)
@@ -498,7 +555,7 @@ async function add<T extends { id: string }>(kind: StoreKind, v: T) {
         },
       })
     )
-  })
+  }))
 }
 function column(index: number) {
   let result = ''
@@ -507,7 +564,7 @@ function column(index: number) {
   return result
 }
 async function update<T>(kind: StoreKind, id: string, delta: Partial<T>) {
-  return withStoreWriteLock(async () => {
+  return withStoreWriteLock(() => invalidatingReads(async () => {
     const s = await snapshot(kind, true)
     const index = s.data.findIndex((r) => r.id === id)
     if (index < 0) throw new Error(`${kind} ${id} not found`)
@@ -529,7 +586,7 @@ async function update<T>(kind: StoreKind, id: string, delta: Partial<T>) {
           requestBody: { valueInputOption: 'RAW', data },
         })
       )
-  })
+  }))
 }
 export const searchQuestionnaires = async (q: string) =>
   (await getQuestionnaires()).filter((v) => matchesQuestionnaire(v, q))
@@ -537,11 +594,16 @@ export const searchCustomers = async (q: string) =>
   (await getCustomers()).filter((v) => matchesCustomer(v, q))
 export const getRoster = () => read<RosterEntry>('ROSTER')
 export const addRoster = (v: RosterEntry) => add('ROSTER', v)
+export const getReservationEmails = () => read<ReservationEmail>('RESERVATION_EMAILS')
+export const addReservationEmail = (v: ReservationEmail) => add('RESERVATION_EMAILS', v)
+export const updateReservationEmail = (id: string, v: Partial<ReservationEmail>) =>
+  update<ReservationEmail>('RESERVATION_EMAILS', id, v)
 
 /** バックアップの複製後、一回の原子的batchUpdateで列名と全行を移行する。 */
 export async function initializeSheets() {
-  return withStoreWriteLock(async () => {
+  return withStoreWriteLock(() => invalidatingReads(async () => {
     const sheets = client()
+    await reserveSharedSheetsReadSlot()
     const metadata = await sheets.spreadsheets.get({
       spreadsheetId: spreadsheetId(),
       fields: 'sheets.properties',
@@ -688,5 +750,5 @@ export async function initializeSheets() {
       })
     }
     return results
-  })
+  }))
 }

@@ -59,8 +59,6 @@ export async function POST(req: NextRequest) {
       }
     })
 
-    // 問診ページの動的セグメントは予約IDではなく questionnaireToken。
-    // 予約IDを入れると questionnaire/[id]/layout.tsx の認証に失敗して404になる。
     const questionnaireUrl = `/questionnaire/${encodeURIComponent(expectedToken)}`
 
     return NextResponse.json({

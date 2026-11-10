@@ -1,12 +1,12 @@
 # 🤿 沖ダイブ・パートナー
 
-ダイビングショップ運営支援 Web アプリ — Next.js 14 + JWT 認証 + Google Sheets
+ダイビングショップ運営支援 Web アプリ — Next.js 16 + JWT 認証 + Google Sheets
 
 ---
 
 ## クイックスタート（チームメンバー向け）
 
-前提: **Node.js 18.17 以上**（`.nvmrc` 参照）と Git。
+前提: **Node.js 24 LTS**（`.nvmrc` 参照）と Git。開発・CI・本番を24系にそろえてください。
 
 ```bash
 git clone <このリポジトリのURL>
@@ -18,12 +18,16 @@ powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
 # Mac / Linux / WSL / Git Bash
 bash scripts/setup.sh
 
-npm run dev   # → http://localhost:3000
+npm run dev   # → http://127.0.0.1:3030
 ```
 
-セットアップスクリプトは「依存インストール → `.env.local` 作成 → `SESSION_SECRET` 自動生成 → 型チェック」まで自動で行います。あとは `.env.local` の `STAFF_CREDENTIALS` に自分のログイン用メール:パスワードを設定するだけです。
+セットアップスクリプトは「依存インストール → `.env.local` 作成 → `SESSION_SECRET` 自動生成 → 型チェック」まで自動で行います。DBを使わないローカル確認では `.env.local` の `STAFF_CREDENTIALS` に自分のログイン用メール:パスワードを設定できます。
 
 **Google Sheets の設定は不要で開発を始められます** — 未設定の場合は `data/*.json` へのローカル保存＋モックデータで全画面が動作します。
+
+PostgreSQLを主保存先にする手順は [PostgreSQL主保存先への移行計画](docs/postgres-primary-plan.md) を参照してください。
+
+WindowsでローカルPostgreSQLを使う場合は、Docker Desktopを起動し、通常のセットアップで`.env.local`の認証設定を済ませてから `powershell -ExecutionPolicy Bypass -File scripts\dev-postgres.ps1` を実行します。起動時に入力したDBパスワードはリポジトリへ保存しません。アプリは`DATA_STORE=postgres`、`SHEETS_SYNC_ENABLED=false`で起動します。DBだけ起動・移行する場合は`-MigrateOnly`を付けます。既存JSONの取込は自動実行せず、`-ImportSource json -LocalDataDir <JSON保存先>`でドライラン、確認後に`-Apply`で投入できます。Dockerのデータは`compose.dev.yml`の名前付きボリュームに保持されるため、次回も同じDBパスワードを入力してください。
 
 詳しいセットアップ手順は [docs/07_MVP版セットアップ手順書.md](docs/07_MVP版セットアップ手順書.md) を参照してください。設計資料（要件定義書・基本設計書・DB設計・詳細設計・画面遷移図）は [docs/](docs/) に同梱しています。開発規約は [CLAUDE.md](CLAUDE.md) を参照してください。
 
@@ -39,7 +43,7 @@ Git / GitHub が初めてのメンバーは [docs/00_GitHub初心者ガイド.md
 cd oki-dive-partner
 npm install
 cp .env.local.example .env.local   # 下記を参考に値を設定
-npm run dev                         # → http://localhost:3000
+npm run dev                         # → http://127.0.0.1:3030
 ```
 
 ---
@@ -48,7 +52,7 @@ npm run dev                         # → http://localhost:3000
 
 ### スタッフ認証（必須）
 
-外部サービス不要。`.env.local` にメールとパスワードを直接書きます。
+DB未接続のローカル確認では外部サービス不要です。`.env.local` の `STAFF_CREDENTIALS` は移行前の互換ログインとして利用します。開発環境でPostgreSQLが未起動の場合、登録したスタッフは`data/staff-users.json`へ保存されます。本番のスタッフ登録はPostgreSQLを使用します。
 
 ```env
 # パイプ | で複数スタッフを追加可能
@@ -56,6 +60,14 @@ STAFF_CREDENTIALS=staff@okidive.com:your_password|admin@okidive.com:admin_pass
 
 # JWT 署名キー（32バイト以上のランダム文字列）
 SESSION_SECRET=replace_with_random_hex
+
+# STAFF_CREDENTIALSからDBへ移行する最初の管理者
+STAFF_ADMIN_EMAIL=admin@okidive.com
+
+# スタッフ登録完了メール（Resend）
+RESEND_API_KEY=re_your_api_key
+EMAIL_FROM=沖ダイブ・パートナー <noreply@example.com>
+APP_BASE_URL=http://127.0.0.1:3030
 ```
 
 `SESSION_SECRET` の生成：
@@ -74,11 +86,31 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 
 旧実装ではパスワード内の2個目以降の `:` が切り捨てられていました。今後は設定したパスワード全体でログインしてください。
 
+### スタッフアカウント
+
+PostgreSQLを設定してからマイグレーションを実行し、初期管理者でログインすると、画面上の「スタッフ管理」から招待リンクを発行できます。スタッフ登録には有効な招待リンクが必要です。
+
+```bash
+npm run db:migrate
+```
+
+初回だけ、`STAFF_CREDENTIALS` と `STAFF_ADMIN_EMAIL` に同じ既存管理者のメールアドレスを設定してログインしてください。ログイン成功時にそのアカウントはscryptハッシュ付きで `staff_users` へ移行され、以後はDBのアカウントを使用します。スタッフ管理画面で招待リンクを発行し、招待されたスタッフが氏名と5文字以上のパスワードを登録します。
+
+- 招待リンクは24時間で期限切れになり、一度登録すると再利用できません。
+- スタッフ登録は招待リンクを必須とし、招待されたメールアドレスと権限は登録画面で変更できません。
+- 管理者はスタッフの権限変更、停止・再開、招待の取消ができます。
+- 最後に残った有効な管理者は停止・降格できません。
+- `RESEND_API_KEY`、`EMAIL_FROM`、`APP_BASE_URL`を設定すると、登録完了時に登録メールアドレス・ログインURLを含む案内メールを送信します。パスワードは安全上送信しません。
+- 招待リンク自体のメール自動送信は行わず、管理画面で発行したリンクを安全な経路で共有します。未設定・送信失敗時もアカウント作成は完了し、画面に警告を表示します。
+- `STAFF_CREDENTIALS` と `STAFF_ADMIN_EMAIL` は移行完了後に本番環境から削除してください。パスワードの平文をリポジトリへ保存しないでください。
+
+実装の認証境界とAPI一覧は [スタッフ認証仕様](docs/security/staff-invite-auth.md) を参照してください。
+
 ### 認証の仕組み
 
 ```
 POST /api/auth  { email, password }
-  → STAFF_CREDENTIALS と照合
+  → staff_usersのscryptハッシュと照合（初回のみSTAFF_CREDENTIALSから移行）
   → 一致したら JWT を生成し HTTP-only Cookie（odp_session）にセット
   → Next.js Middleware がすべてのページリクエストで Cookie を検証
   → 無効なら /login にリダイレクト
@@ -106,13 +138,29 @@ Sheetsへの書き込みはFirestoreの分散ロックを使用します。同�
 
 ### スプレッドシートの初期化・移行
 
+この保守APIは `npm run dev` で起動した開発環境専用です。必要なバックアップと設定を確認し、`.env.local` の `ENABLE_SHEETS_SETUP=true` を明示的に設定してサーバーを再起動してください。ログイン後、同じブラウザーの開発者コンソールから `fetch('/api/setup', { method: 'POST' })` で実行できます。作業後は設定をfalseへ戻してください。
+
 ```
-POST http://localhost:3000/api/setup
+POST http://127.0.0.1:3030/api/setup
 ```
 
 スタッフとしてログインしたセッションでPOSTすると、「予約」「問診票」「顧客台帳」「名簿」を初期化・移行します。既存シートは複製してバックアップし、ヘッダー名を使って全行を移行します。予約データでは `diveDate` を日付の正準フィールドとして扱い、旧 `date` / `course` / `phone` / `notes` 列も読み替えます。ステータスは旧文字列と `STS-01`〜`STS-06` を保存値のまま扱います。既存予約にはスタッフが予約一覧を開いた際に問診URL用トークンを発行します。移行後は旧スキーマへの書き込みが拒否されます。GETではデータを変更しません。更新前に保存した予約QRは問診ページを開けないため、新しい問診URLを参加者へ共有してください。運用開始前に [レビュー修正・移行手順](docs/reviews/2026-10-06-review-fixes.md) を確認してください。
 
-**本番環境では実行後に `src/app/api/setup/route.ts` を削除するか、アクセスを制限してください。**
+**本番では `ENABLE_SHEETS_SETUP=true` でも実行できません。** 未認証は401、認証済みでも本番または無効設定なら404です。本番用Sheetsの保守は、バックアップを確認したうえで、設定を限定したローカルの開発環境から明示的に行ってください。
+
+### 公開予約の受付メール
+
+公開予約フォームは `Idempotency-Key` を付けて予約を保存し、受付メールをOutboxに登録します。メール送信失敗時も予約は保持し、次のcronで再試行します。送信内容に問診URLや管理画面URLは含めません。
+
+運用前に使用中のデータ保存先を確認してください。`DATA_STORE=postgres` の場合は `npm run db:migrate` で `008_reservation_email.sql` を適用します。Sheetsが主ストアの場合は予約シートと受付メールシートの移行が必要です。開発環境のスタッフ用 `POST /api/setup` はバックアップ後に実行できます。本番Sheetsでは、前述の手順で本番データを安全に保守できる環境を用意してから移行してください。移行前に新しいコードを展開すると、予約保存が失敗する可能性があります。
+
+`RESEND_API_KEY`、`EMAIL_FROM`、`CRON_SECRET` を設定し、スケジューラーから `GET /api/cron/reservation-emails` を定期的に呼び出します。リクエストには `Authorization: Bearer <CRON_SECRET>` を付けます。再送が必要な場合は、スタッフとして `POST /api/reservations/email-retry` に `{ "reservationId": "R-..." }` を送信します。cronを設定しない間、受付メールはOutboxに留まり送信されません。
+
+### スタッフAPIの認証
+
+顧客・予約・問診・名簿・問診URL発行/失効・setupの全操作は、各ハンドラーの先頭で共通の `requireStaffSession()` を実行します。proxyが実行されなくても、未認証はデータ取得・更新・ロックの前に401のJSONで拒否します。署名鍵の設定不備は503です。個人情報を含むスタッフAPIの応答には `Cache-Control: no-store` を設定します。
+
+公開予約・公開問診・受付QRにはスタッフのログインを要求せず、従来の予約トークン検証を維持します。cronは独立した `CRON_SECRET` のBearer認証で保護します。保護画面の未認証アクセスはログインへ誘導します。[認証仕様と検証](docs/security/staff-api-auth.md)
 
 ### Google Forms予約の自動取込（任意）
 
@@ -135,10 +183,18 @@ Vercel ダッシュボード → Settings → Environment Variables で以下を
 | 変数名 | 値 |
 |---|---|
 | `STAFF_CREDENTIALS` | `staff@okidive.com:pass\|staff2@okidive.com:pass2` |
+| `STAFF_ADMIN_EMAIL` | 初回移行する管理者メール |
+| `DATABASE_URL` | PostgreSQL接続URL |
+| `DATA_STORE` | 主保存先をPostgreSQLにする場合は`postgres` |
 | `SESSION_SECRET` | ランダム 32 バイト hex |
+| `RESEND_API_KEY` | Resend APIキー |
+| `EMAIL_FROM` | Resendで認証済みの送信元 |
+| `CRON_SECRET` | Sheets同期と受付メール送信cronの認証キー |
+| `APP_BASE_URL` | メール内ログインリンクのベースURL |
 | `GOOGLE_SERVICE_ACCOUNT_EMAIL` | サービスアカウントのメール |
 | `GOOGLE_PRIVATE_KEY` | `"-----BEGIN PRIVATE KEY-----\n..."` |
 | `GOOGLE_SPREADSHEET_ID` | スプレッドシート ID |
+| `SHEETS_SYNC_ENABLED` | PostgreSQLからSheetsへ同期する場合だけ`true` |
 
 ### GitHub Actions による自動チェック
 
@@ -148,7 +204,9 @@ Vercel ダッシュボード → Settings → Environment Variables で以下を
 2. `npm ci` による依存関係のインストール
 3. `npm run lint` によるLint
 4. `npm run typecheck` による型チェック
-5. `npm run build` による本番ビルド確認
+5. `npm test` による回帰テスト
+6. `npm run build` による本番ビルド確認
+7. `npm run test:security` による使い捨てJSONデータでのHTTP検証
 
 GitHubリポジトリの **Settings → Branches** で、`main`へのマージ条件にActionsのジョブ **Lint, typecheck, and build** を必須チェックとして追加すると、チェックに失敗した変更のマージを防止できます。
 
@@ -163,11 +221,15 @@ src/
 ├── app/
 │   ├── api/
 │   │   ├── auth/route.ts           ← POST ログイン / DELETE ログアウト / GET 現在ユーザー
+│   │   ├── auth/register/          ← 招待リンクによるスタッフ登録
+│   │   ├── auth/invitations/       ← 管理者向け招待の作成・一覧・取消
+│   │   └── auth/staff/             ← 管理者向けスタッフ権限・停止管理
 │   │   ├── reservations/route.ts   ← 予約 CRUD（Google Sheets）
 │   │   ├── questionnaires/route.ts ← 問診票 CRUD
 │   │   ├── customers/route.ts      ← 顧客台帳 CRUD
 │   │   └── setup/route.ts          ← バックアップ付きスキーマ移行（POST）
-│   ├── login/                      ← ログイン画面
+│   ├── login/                      ← ログイン / スタッフ登録画面
+│   ├── staff/                      ← 管理者向けスタッフ管理画面
 │   ├── dashboard/                  ← 予約サマリー + 海況
 │   ├── reservations/               ← 予約一覧・登録
 │   ├── questionnaire/[id]/         ← 問診票入力（ダイバー向け・認証不要）
@@ -181,7 +243,7 @@ src/
 │   ├── api.ts           ← クライアント側 fetch 関数
 │   ├── mockData.ts      ← フォールバック用モックデータ
 │   └── weather.ts       ← 気象庁オープンデータ（沖縄）
-├── middleware.ts         ← Edge Middleware：JWT Cookie でルート保護
+├── proxy.ts              ← Node.js Proxy：画面のログイン誘導とAPIの401応答
 └── types/index.ts        ← 型定義
 ```
 
@@ -201,11 +263,13 @@ Google Sheets（予約シート）
 
 ```
 POST /api/auth { email, password }
-  → validateCredentials()（STAFF_CREDENTIALS 照合）
+  → staff_usersのscryptハッシュ照合（初回のみSTAFF_CREDENTIALSから移行）
   → createSessionToken()（JWT 生成）
   → HTTP-only Cookie にセット（odp_session）
 
 以降のリクエスト:
-  → middleware.ts が Cookie を検証
-  → 無効なら /login にリダイレクト
+  → proxy.ts が Cookie を検証
+  → スタッフAPIはハンドラーでも requireStaffSession() を実行
+  → 無効ならAPIは401のJSON、画面は /login にリダイレクト
 ```
+

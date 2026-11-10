@@ -6,17 +6,23 @@ import Link from 'next/link'
 import WeatherWidget from '@/components/WeatherWidget'
 import Navigation from '@/components/Navigation'
 import { useAuth } from '@/lib/authContext'
-import { fetchReservations, fetchQuestionnaires, patchReservation, ApiRequestError } from '@/lib/api'
+import { useReservationLists } from '@/lib/useReservationLists'
+import { patchReservation, ApiRequestError } from '@/lib/api'
 import { getStatusName } from '@/lib/masters'
 import {
+  cancellationPhaseFor,
   cancelledReservationStatus,
   confirmedReservationStatus,
   isCancellableReservationStatus,
+  isCancelledReservationStatus,
   isPendingReservationStatus,
+  reservationMatchesCategory,
   reservationStatusLabel,
   reservationStatusStyle,
+  type ReservationCategory,
 } from '@/lib/reservationStatus'
 import QuestionnaireUrlButton from '@/components/QuestionnaireUrlButton'
+import OtaCsvImport from '@/components/OtaCsvImport'
 import type { Reservation, QuestionnaireData } from '@/types'
 
 const CHANNEL_LABELS: Record<Reservation['channel'], string> = {
@@ -36,16 +42,29 @@ function statusLabel(status: string): string {
   return status.startsWith('STS-') ? getStatusName(status) : reservationStatusLabel(status)
 }
 
+function cancellationLabel(phase: 'before' | 'after'): string {
+  return phase === 'after' ? '承認後キャンセル' : '確定前キャンセル／却下'
+}
+
+function formatCancellationDate(value?: string): string {
+  if (!value) return '日時未登録'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return '日時未登録'
+  return new Intl.DateTimeFormat('ja-JP', {
+    timeZone: 'Asia/Tokyo',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit',
+  }).format(date)
+}
+
 export default function ReservationsPage() {
   const user = useAuth()
   const router = useRouter()
-  const [reservations, setReservations] = useState<Reservation[]>([])
   const [actionError,setActionError]=useState('')
-  const [questionnaires, setQuestionnaires] = useState<QuestionnaireData[]>([])
   const [successMessage, setSuccessMessage] = useState('')
   // 空文字 = 全件表示。日付を選ぶとその日のみ表示
   const [dateFilter, setDateFilter] = useState('')
-  const [loading, setLoading] = useState(true)
+  const [category, setCategory] = useState<ReservationCategory>('all')
 
   useEffect(() => {
     if (new URLSearchParams(window.location.search).get('saved') === '1') {
@@ -55,26 +74,18 @@ export default function ReservationsPage() {
   }, [])
 
   useEffect(() => {
-    if (user === undefined) return
-    if (!user) { router.push('/login'); return }
-    const load = () => Promise.all([fetchReservations(), fetchQuestionnaires()]).then(([res, qs]) => {
-      setReservations(res)
-      setQuestionnaires(qs)
-      setLoading(false)
-    }).catch(() => { setActionError('データを読み込めませんでした。更新して再度お試しください。'); setLoading(false) })
-    load()
-    // 客側フォームからの申し込みを自動反映（10秒ごと＋ウィンドウ復帰時）
-    const iv = setInterval(load, 10000)
-    window.addEventListener('focus', load)
-    return () => { clearInterval(iv); window.removeEventListener('focus', load) }
+    if (user === null) router.push('/login')
   }, [user, router])
+
+  const { reservations, setReservations, questionnaires, loading, loadError, reloadReservationsFresh } =
+    useReservationLists(Boolean(user))
 
   function questionnaireIdFor(reservationId: string): string | undefined {
     return questionnaires.find((q) => q.reservationId === reservationId)?.id
   }
 
   const filtered = reservations
-    .filter((r) => !dateFilter || r.diveDate === dateFilter)
+    .filter((r) => (!dateFilter || r.diveDate === dateFilter) && reservationMatchesCategory(r, category))
     .sort((a, b) => a.diveDate.localeCompare(b.diveDate) ||
       TIME_SLOT_ORDER[a.timeSlot] - TIME_SLOT_ORDER[b.timeSlot] ||
       (a.time ?? '').localeCompare(b.time ?? ''))
@@ -85,14 +96,12 @@ export default function ReservationsPage() {
     if (!reservation || !isCancellableReservationStatus(reservation.status)) return
     try {
       const status = cancelledReservationStatus(reservation)
-      const updatedAt = await patchReservation(id, { status }, reservation.updatedAt ?? '')
-      setReservations((prev) => prev.map((r) => r.id === id ? { ...r, status, updatedAt } : r))
+      await patchReservation(id, { status }, reservation.updatedAt ?? '')
+      await reloadReservationsFresh()
       setActionError('')
     } catch (err) {
       setActionError(err instanceof Error ? err.message : '保存できませんでした')
-      if (err instanceof ApiRequestError && err.status === 409) {
-        try { setReservations(await fetchReservations()) } catch { /* keep the visible stale row */ }
-      }
+      if (err instanceof ApiRequestError && err.status === 409) await reloadReservationsFresh()
     }
   }
 
@@ -106,17 +115,12 @@ export default function ReservationsPage() {
       setActionError('')
     } catch (err) {
       setActionError(err instanceof Error ? err.message : '保存できませんでした')
-      if (err instanceof ApiRequestError && err.status === 409) {
-        try { setReservations(await fetchReservations()) } catch { /* keep the visible stale row */ }
-      }
+      if (err instanceof ApiRequestError && err.status === 409) await reloadReservationsFresh()
     }
   }
 
-  function handleCsvImport(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0]
-    if (!file) return
-    alert(`📥 "${file.name}" を読み込みました\n\nCSV をパースして /api/reservations に POST します。`)
-    e.target.value = ''
+  async function reloadAfterImport() {
+    try { await reloadReservationsFresh() } catch { /* 次回の自動更新で反映される */ }
   }
 
   if (loading) return <div className="min-h-screen flex items-center justify-center text-gray-400 text-sm">読み込み中…</div>
@@ -126,6 +130,7 @@ export default function ReservationsPage() {
       <Navigation />
       <WeatherWidget />
       {actionError && <p role="alert" className="p-4 text-red-700">{actionError}</p>}
+      {loadError && <p role="status" className="p-4 text-amber-700">{loadError}</p>}
       <main className="max-w-5xl mx-auto px-4 py-6 pb-20 md:pb-6 space-y-4">
 
         <div className="flex flex-wrap items-center gap-3">
@@ -142,14 +147,24 @@ export default function ReservationsPage() {
               すべて表示
             </button>
           )}
-          <label className="cursor-pointer text-sm border border-gray-300 rounded-lg px-3 py-1.5 hover:bg-gray-50 transition-colors">
-            📥 CSV取込
-            <input type="file" accept=".csv" className="hidden" onChange={handleCsvImport} />
-          </label>
           <Link href="/reservations/new"
             className="bg-ocean-600 text-white text-sm px-4 py-1.5 rounded-lg hover:bg-ocean-700 transition-colors">
             ＋ 予約追加
           </Link>
+          {/* 取込結果パネルは basis-full で操作行の下に折り返す */}
+          <OtaCsvImport onImported={reloadAfterImport} />
+        </div>
+
+        <div role="group" aria-label="予約ステータスで絞り込み" className="flex flex-wrap gap-2">
+          {([['all', 'すべて'], ['confirmed', '承認済み（確定）'],
+            ['progress', '進行中（受付・確認中）'], ['before', 'キャンセル／却下（確定前）'],
+            ['after', '承認後キャンセル']] as const).map(([value, label]) => (
+            <button key={value} type="button" aria-pressed={category === value}
+              onClick={() => setCategory(value)}
+              className={`rounded-lg border px-3 py-1.5 text-sm ${category === value ? 'bg-ocean-600 text-white border-ocean-600' : 'bg-white text-gray-700 border-gray-300'}`}>
+              {label}
+            </button>
+          ))}
         </div>
 
         {successMessage && (
@@ -161,7 +176,7 @@ export default function ReservationsPage() {
         <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
           {filtered.length === 0 ? (
             <p className="text-center text-gray-400 py-12 text-sm">
-              {dateFilter ? 'この日の予約はありません' : '予約はありません'}
+              絞り込み条件に一致する予約はありません
             </p>
           ) : (
             <div className="divide-y divide-gray-100">
@@ -187,6 +202,15 @@ export default function ReservationsPage() {
                         </div>
                         <div className="text-sm text-gray-600">{r.courseName}</div>
                         <div className="text-xs text-gray-400 mt-0.5">📞 {r.guestPhone}</div>
+                        {isCancelledReservationStatus(r.status) && (
+                          <div className="text-xs text-red-700 mt-1">
+                            {cancellationPhaseFor(r)
+                              ? cancellationLabel(cancellationPhaseFor(r) as 'before' | 'after')
+                              : 'キャンセル履歴未登録'}
+                            {' · '}{formatCancellationDate(r.cancelledAt)}
+                            {r.cancellationReason && ` · 理由: ${r.cancellationReason}`}
+                          </div>
+                        )}
                         {r.staffNote && <div className="text-xs text-gray-500 mt-1 bg-gray-50 rounded px-2 py-1">💬 {r.staffNote}</div>}
                       </div>
                       <div className="flex flex-col gap-1.5 shrink-0">
