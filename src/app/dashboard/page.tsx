@@ -16,6 +16,7 @@ import {
   reservationStatusLabel,
   reservationStatusStyle,
 } from '@/lib/reservationStatus'
+import { hasPendingCancellationRequest } from '@/lib/cancellationRequest'
 import QuestionnaireUrlButton from '@/components/QuestionnaireUrlButton'
 import type { Reservation, QuestionnaireData } from '@/types'
 
@@ -54,7 +55,6 @@ export default function DashboardPage() {
   const user = useAuth()
   const router = useRouter()
   const [actionError,setActionError]=useState('')
-  const [registrationNotice,setRegistrationNotice]=useState('')
 
   const today    = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Tokyo' })
   const tomorrowDate = new Date()
@@ -63,16 +63,6 @@ export default function DashboardPage() {
 
   useEffect(() => {
     if (user === null) router.push('/login')
-    const params = new URLSearchParams(window.location.search)
-    if (params.get('registered') === '1') {
-      const mailStatus = params.get('mail')
-      setRegistrationNotice(mailStatus === 'sent'
-        ? 'アカウントを作成し、登録したメールアドレスへ案内メールを送信しました。'
-        : mailStatus === 'not-configured'
-          ? 'アカウントを作成してログインしました。メール未送信です。RESEND_API_KEYとEMAIL_FROMを設定してください。'
-          : 'アカウントを作成してログインしましたが、メールサービスへの送信に失敗しました。送信元ドメインとResendの設定を確認してください。')
-      window.history.replaceState({}, '', '/dashboard')
-    }
   }, [user, router])
 
   const { reservations, setReservations, questionnaires, loading, loadError, reloadReservationsFresh } =
@@ -101,6 +91,10 @@ export default function DashboardPage() {
   const pendingRes = reservations
     .filter((r) => isPendingReservationStatus(r.status))
     .sort((a, b) => a.diveDate.localeCompare(b.diveDate) || byTimeSlot(a, b))
+  // お客様からのキャンセル申請（Issue #97）。通知の正はこの一覧で、見落とさないよう最上部に出す。
+  const cancelRequests = reservations
+    .filter(hasPendingCancellationRequest)
+    .sort((a, b) => a.diveDate.localeCompare(b.diveDate) || byTimeSlot(a, b))
   const totalGuests = todayRes.reduce((s, r) => s + r.guestCount, 0)
   const withQr = todayRes.filter((r) =>
     r.questionnaireCompleted || r.questionnaireId || r.questionnaireIds || questionnaireIdFor(r, questionnaires)
@@ -111,10 +105,46 @@ export default function DashboardPage() {
   return (
     <div className="min-h-screen">
       <Navigation />
-      {registrationNotice && <p className={`p-4 ${registrationNotice.includes('送信しました') ? 'text-green-700 bg-green-50' : 'text-amber-700 bg-amber-50'}`}>{registrationNotice}</p>}
       {actionError && <p role="alert" className="p-4 text-red-700">{actionError}</p>}
       {loadError && <p role="status" className="p-4 text-amber-700">{loadError}</p>}
       <main className="max-w-5xl mx-auto px-4 py-6 pb-20 md:pb-6 space-y-6">
+
+        <section className="rounded-xl border border-ocean-200 bg-white p-4 space-y-3" aria-label="チェックイン受付">
+          <h2 className="font-bold text-gray-800">チェックイン受付</h2>
+          <p className="text-sm text-gray-600">店舗スマホでお客さんのQRを読み取り、PCで問診を確認して受付します。</p>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Link href="/questionnaire/scan" className="rounded-lg bg-ocean-600 px-4 py-3 text-center font-medium text-white">PCで受付を開く</Link>
+            <Link href="/checkin/mobile" className="rounded-lg border border-ocean-600 px-4 py-3 text-center font-medium text-ocean-700">このスマホでQRを読み取る</Link>
+          </div>
+        </section>
+
+        {cancelRequests.length > 0 && (
+          <section aria-label="キャンセル申請" className="bg-rose-50 border border-rose-300 rounded-xl overflow-hidden">
+            <div className="flex items-center justify-between px-4 py-3 border-b border-rose-200">
+              <h2 className="font-semibold text-rose-900">
+                ⚠ お客様からのキャンセル申請（{cancelRequests.length}件）
+              </h2>
+              <Link href="/reservations?category=cancelRequest" className="text-xs text-rose-800 underline hover:text-rose-950">
+                予約管理で対応する
+              </Link>
+            </div>
+            <div className="divide-y divide-rose-100">
+              {cancelRequests.map((r) => (
+                <div key={r.id} className="px-4 py-3 flex items-center gap-3">
+                  <div className="text-sm font-mono font-semibold text-rose-900 shrink-0">
+                    {r.diveDate.slice(5).replace('-', '/')} {displayTime(r)}
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <div className="font-medium text-gray-800 text-sm">{r.guestName}（{r.guestCount}名）</div>
+                    <div className="text-xs text-gray-500 truncate">
+                      {r.courseName}{r.cancellationRequestNote ? ` ／ 理由: ${r.cancellationRequestNote}` : ''}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
 
         {pendingRes.length > 0 && (
           <div className="bg-yellow-50 border border-yellow-300 rounded-xl overflow-hidden">
