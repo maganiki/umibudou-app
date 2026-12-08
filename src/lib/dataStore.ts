@@ -8,6 +8,7 @@ import type { Customer, QuestionnaireData, QuestionnaireFormData, Reservation, R
 import * as sheets from './sheets'
 import * as local from './localStore'
 import * as postgres from './postgresStore'
+import type { CheckinVisitResult } from './visitCount'
 export { DataStoreError } from './dataStoreErrors'
 
 export interface PublicQuestionnaireSubmission {
@@ -34,7 +35,25 @@ export type QuestionnaireResolutionResult =
   | { status: 'not_found' }
   | { status: 'not_pending' }
   | { status: 'customer_not_found' }
-  | { status: 'customer_conflict' }
+  /** customerId は、問診がすでに紐付いている顧客 */
+  | { status: 'customer_conflict'; customerId: string }
+
+export type QuestionnaireReassignTarget =
+  | { customerId: string }
+  | { createCustomer: true }
+
+export type QuestionnaireReassignResult =
+  | { status: 'reassigned'; questionnaire: QuestionnaireData; previousCustomerId: string; newCustomerId: string }
+  | { status: 'not_found' }
+  | { status: 'not_linked' }
+  | { status: 'same_customer' }
+  | { status: 'customer_not_found' }
+
+export type CustomerMergeResult =
+  | { status: 'merged'; target: Customer; source: Customer; movedQuestionnaires: number; movedReservations: number }
+  | { status: 'same_customer' }
+  | { status: 'not_found' }
+  | { status: 'already_merged' }
 
 export interface DataStore {
   getReservations(): Promise<Reservation[]>
@@ -61,14 +80,40 @@ export interface DataStore {
   getCustomers(): Promise<Customer[]>
   searchCustomers(query: string): Promise<Customer[]>
   addCustomer(data: Customer): Promise<void>
+  /**
+   * 既存顧客との照合と追加を1つのトランザクションで行う（PostgreSQL用・Issue #141）。
+   * findDuplicates が候補を返したら追加しない。未実装のストアは API 側が共有の書き込みロック内で処理する。
+   */
+  addCustomerUnlessDuplicate?<T>(
+    data: Customer,
+    findDuplicates: (customers: Customer[]) => T[]
+  ): Promise<{ status: 'created' } | { status: 'duplicate'; candidates: T[] }>
   updateCustomer(id: string, data: Partial<Customer>, expectedUpdatedAt?: string): Promise<void>
+  /** PostgreSQL: 名簿・問診との照合と顧客の更新を同じトランザクションで行う。 */
+  updateVisitReview?<T>(
+    id: string,
+    decide: (current: Customer | undefined, roster: RosterEntry[], questionnaires: QuestionnaireData[]) => {
+      result: T
+      update?: Partial<Customer>
+    },
+  ): Promise<T>
   getRoster(): Promise<RosterEntry[]>
   addRoster(data: RosterEntry): Promise<void | RosterEntry>
+  /** 本人確認の前に受付した名簿へ、決まった顧客IDを記録する（Issue #96。来店回数＝名簿の該当顧客IDの件数） */
+  updateRoster(id: string, data: Pick<RosterEntry, 'customerId'>): Promise<void>
   /** PostgreSQL provides cross-instance transactional implementations; legacy stores use their existing flow. */
   submitPublicQuestionnaire?(input: PublicQuestionnaireSubmission): Promise<PublicQuestionnaireSubmissionResult>
   /** Staff submissions use the same atomic identity review and linking flow without guest-link expiry checks. */
   submitStaffQuestionnaire?(input: StaffQuestionnaireSubmission): Promise<PublicQuestionnaireSubmissionResult>
   resolveQuestionnaireForCustomer?(questionnaireId: string, customerId: string): Promise<QuestionnaireResolutionResult>
+  /** 名簿追加済み・本人確認済みの問診票について来店回数を1回だけ加算する（Issue #96）。未実装のストアは lib/visitCount を共有ロック内で使う。 */
+  recordCheckinVisit?(questionnaireId: string): Promise<CheckinVisitResult>
+  /** 本人確認の結果、別人と判断した問診を新規顧客として登録する（PostgreSQLのみ。旧ストアはAPI側で処理） */
+  registerQuestionnaireAsNewCustomer?(questionnaireId: string): Promise<QuestionnaireResolutionResult>
+  /** 確認済み問診票の顧客を別顧客（または新規顧客）へ付け替える（PostgreSQL用・Issue #107） */
+  reassignQuestionnaireCustomer?(questionnaireId: string, target: QuestionnaireReassignTarget): Promise<QuestionnaireReassignResult>
+  /** 重複した顧客を1人に統合する（PostgreSQL用・Issue #106） */
+  mergeCustomers?(targetCustomerId: string, sourceCustomerId: string, mergedBy: string): Promise<CustomerMergeResult>
 }
 
 export const USE_SHEETS = !!(

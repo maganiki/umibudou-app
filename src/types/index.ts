@@ -10,6 +10,8 @@ export interface Reservation {
   createdAt?: string
   updatedAt?: string
   customerId?: string
+  /** スタッフが予約編集で代表者の顧客を手動指定・解除したか（true のときは自動判定で上書きしない） */
+  customerIdManual?: boolean
   guestName: string
   guestPhone: string
   guestEmail?: string
@@ -53,6 +55,8 @@ export interface Reservation {
   cancellationRequestNote?: string
   /** スタッフが申請を承認または却下した日時（ISO 8601）。 */
   cancellationRequestResolvedAt?: string
+  /** 店舗都合の中止・変更に関する顧客連絡履歴（JSON配列・Issue #123）。 */
+  shopContactLogs?: string
 }
 
 /** 旧 date/course/phone/notes 入力を許す移行期間中のAPI境界型。 */
@@ -182,6 +186,12 @@ export interface QuestionnaireData {
   staffCheckNote?: string
   qrIssuedAt?: string
   submissionState?: 'pending' | 'complete'
+  /** 複数人予約での参加者の状態（Issue #122）。cancelled / replaced は履歴を残したまま提出枠から除外する */
+  participantStatus?: 'active' | 'cancelled' | 'replaced'
+  /** 参加者の状態を更新した日時（ISO 8601） */
+  participantStatusUpdatedAt?: string
+  /** 交代・一部キャンセル時のスタッフメモ */
+  participantStatusNote?: string
 }
 
 /** 検索候補に表示し、健康情報を含めない一覧用データ */
@@ -190,6 +200,20 @@ export type QuestionnaireSummary = Pick<
   'id' | 'reservationId' | 'submittedAt' | 'lastName' | 'firstName' |
   'lastNameKana' | 'firstNameKana' | 'phone'
 >
+
+/**
+ * 問診票管理画面の一覧1行分（Issue #126）。
+ * 健康情報は要注意の件数だけを持ち、申告の中身・住所・緊急連絡先は含めない。
+ */
+export type QuestionnaireListItem = QuestionnaireSummary &
+  Pick<QuestionnaireData, 'customerId' | 'staffReviewStatus' | 'staffCheckStatus' | 'doctorClearance' | 'qrUsed'> & {
+    healthAlertCount: number
+    /** 予約が見つからない場合は空文字 */
+    diveDate: string
+    courseName: string
+    reservationStatus: string
+    cancellationRequestPending: boolean
+  }
 
 /** 顧客別ダイブ履歴の構築に必要な問診票の関連情報。 */
 export type QuestionnaireReservationLink = Pick<
@@ -217,6 +241,9 @@ export type QuestionnaireFormData = Omit<
   | 'staffCheckNote'
   | 'qrIssuedAt'
   | 'submissionState'
+  | 'participantStatus'
+  | 'participantStatusUpdatedAt'
+  | 'participantStatusNote'
 >
 
 export interface Customer {
@@ -252,6 +279,19 @@ export interface Customer {
   lastDiveDate?: string
   lastDivePeriod?: string
   dmConsent?: string | boolean
+  /** 重複顧客の統合先顧客ID（設定されている場合は統合済み＝無効） */
+  mergedIntoCustomerId?: string
+  /** 顧客統合を実行した日時（ISO 8601） */
+  mergedAt?: string
+  /** 顧客統合を実行したスタッフ（メールまたは表示名） */
+  mergedBy?: string
+  /**
+   * 来店回数の見直しで「このままでよい」と確認した記録（Issue #147）。
+   * JSON：{ visitCount, rosterVisitCount, reviewedAt, reviewedBy }。どちらかの回数が変わるまで見直しリストに出さない
+   */
+  visitCountReview?: string
+  /** 本人からの訂正・削除・開示依頼の対応記録（JSON配列・Issue #124） */
+  privacyRequestLogs?: string
 }
 
 export interface WeatherDay {

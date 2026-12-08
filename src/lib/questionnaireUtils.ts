@@ -21,7 +21,10 @@ function normalizePhone(value: string): string {
 
 /** ID・予約ID・QRトークン・氏名（漢字/カナ）・電話番号による部分検索。 */
 export function matchesQuestionnaire(
-  questionnaire: QuestionnaireData,
+  questionnaire: Pick<
+    QuestionnaireData,
+    'id' | 'reservationId' | 'lastName' | 'firstName' | 'lastNameKana' | 'firstNameKana' | 'phone' | 'qrToken'
+  >,
   query: string
 ): boolean {
   const rawQuery = query.trim()
@@ -59,4 +62,18 @@ export function nextCustomerId(customerIds: string[]): string {
 
   if (maxId >= 9999) throw new Error('Customer ID limit reached (C-9999)')
   return `C-${String(maxId + 1).padStart(4, '0')}`
+}
+
+/**
+ * JSON・Sheets 用の次の顧客ID。台帳へ追加する前に問診へ記録した番号（登録が途中で止まった分）も
+ * 使用済みと数え、別の人の登録に使い回さない（Issue #115）。PostgreSQL は1つのトランザクションなので不要。
+ */
+export function nextUnusedCustomerId(
+  customers: { id: string }[],
+  questionnaires: Pick<QuestionnaireData, 'customerId'>[],
+): string {
+  return nextCustomerId([
+    ...customers.map((customer) => customer.id),
+    ...questionnaires.map((questionnaire) => questionnaire.customerId ?? ''),
+  ])
 }

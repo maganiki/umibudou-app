@@ -17,10 +17,34 @@ import { normalizeReservationInput, normalizeReservationPatch } from './reservat
 import { createReservationQuestionnaireToken, questionnaireTokenExpiryForDiveDate } from './reservationQuestionnaireToken'
 import { isQuestionnaireReservationAllowed } from './reservationStatus'
 import { query, withTransaction } from './db'
+import {
+  isReservationRepresentative,
+  matchCustomer,
+  normalizeBirthDate,
+  normalizeEmail,
+  normalizeKana,
+  normalizeName,
+  normalizePhoneNumber,
+  profileChangeNote,
+  reviewNote,
+  type CustomerMatch,
+} from './customerMatching'
+import {
+  autoLinkedCustomerUpdate,
+  newCustomerFromQuestionnaire,
+  normalizeVisitDate,
+  revertReservationVisit,
+  staffConfirmedCustomerUpdate,
+} from './customerLedger'
+import { buildMergedCustomerUpdate, buildMergedSourcePatch } from './customerMerge'
 import { DataStoreConflictError, DataStoreError } from './dataStoreErrors'
+import { hasConfirmedCustomer, type CheckinVisitResult } from './visitCount'
 import type {
+  CustomerMergeResult,
   PublicQuestionnaireSubmission,
   PublicQuestionnaireSubmissionResult,
+  QuestionnaireReassignResult,
+  QuestionnaireReassignTarget,
   QuestionnaireResolutionResult,
   StaffQuestionnaireSubmission,
 } from './dataStore'
@@ -29,13 +53,14 @@ type Row = QueryResultRow
 type EntityType = 'customer' | 'reservation' | 'questionnaire' | 'roster'
 
 const RESERVATION_FIELDS: (keyof Reservation)[] = [
-  'id', 'createdAt', 'updatedAt', 'customerId', 'guestName', 'guestPhone', 'guestEmail',
+  'id', 'createdAt', 'updatedAt', 'customerId', 'customerIdManual', 'guestName', 'guestPhone', 'guestEmail',
   'diveDate', 'time', 'timeSlot', 'courseId', 'courseName', 'guestCount', 'status',
   'staffId', 'staffName', 'channel', 'questionnaireId', 'questionnaireIds',
   'questionnaireToken', 'questionnaireTokenExpiresAt', 'questionnaireCompleted', 'divePoint', 'staffNote',
   'publicRequestKey',
   'cancellationPhase', 'cancelledAt', 'cancellationReason',
   'cancellationRequestStatus', 'cancellationRequestedAt', 'cancellationRequestNote', 'cancellationRequestResolvedAt',
+  'shopContactLogs',
 ]
 
 const RESERVATION_EMAIL_FIELDS: (keyof ReservationEmail)[] = [
@@ -60,6 +85,7 @@ export const QUESTIONNAIRE_FIELDS: (keyof QuestionnaireData)[] = [
   'medicalCertificate', 'doctorClearance', 'staffCheckStatus', 'staffCheckNote', 'submissionState',
   'agreeRisk', 'agreeMedical', 'agreePhoto', 'consentAt', 'qrToken', 'qrExpiresAt', 'qrUsed',
   'doctorDivingPermit', 'staffReviewStatus', 'staffReviewNotes',
+  'participantStatus', 'participantStatusUpdatedAt', 'participantStatusNote',
 ]
 
 export const CUSTOMER_FIELDS: (keyof Customer)[] = [
@@ -67,13 +93,16 @@ export const CUSTOMER_FIELDS: (keyof Customer)[] = [
   'visitCount', 'hasCCard', 'cCardType', 'totalDives', 'healthNotes', 'guideNotes', 'registeredAt',
   'updatedAt', 'birthDate', 'gender', 'postalCode', 'address', 'emergencyName', 'emergencyRelation',
   'emergencyPhone', 'cCardOrg', 'lastDiveDate', 'lastDivePeriod', 'dmConsent',
+  'mergedIntoCustomerId', 'mergedAt', 'mergedBy', 'visitCountReview', 'privacyRequestLogs',
 ]
 
 const DATE_TIME_FIELDS = new Set([
   'createdAt', 'updatedAt', 'questionnaireTokenExpiresAt', 'submittedAt', 'consentAt', 'qrExpiresAt', 'registeredAt',
   'availableAt', 'lastAttemptAt', 'lockedUntil', 'sentAt', 'cancelledAt',
-  'cancellationRequestedAt', 'cancellationRequestResolvedAt',
+  'cancellationRequestedAt', 'cancellationRequestResolvedAt', 'mergedAt', 'participantStatusUpdatedAt',
 ])
+
+const NULLABLE_FK_FIELDS = new Set(['customerId', 'mergedIntoCustomerId'])
 
 /** 項目名（camelCase）を列名（snake_case）にする。数字の前も区切る（flightWithin48h → flight_within_48h）。 */
 export function columnName(field: string): string {
@@ -81,7 +110,7 @@ export function columnName(field: string): string {
 }
 
 function timestampValue(field: string, value: unknown): unknown {
-  if (DATE_TIME_FIELDS.has(field) && value === '') return null
+  if ((DATE_TIME_FIELDS.has(field) || NULLABLE_FK_FIELDS.has(field)) && value === '') return null
   return value
 }
 
@@ -206,6 +235,7 @@ function mapReservation(row: Row): Reservation {
     createdAt: dateTimeString(row, 'created_at'),
     updatedAt: dateTimeString(row, 'updated_at'),
     customerId: optionalString(row, 'customer_id'),
+    customerIdManual: booleanValue(row, 'customer_id_manual'),
     guestName: stringValue(row, 'guest_name'),
     guestPhone: stringValue(row, 'guest_phone'),
     guestEmail: optionalString(row, 'guest_email'),
@@ -238,6 +268,7 @@ function mapReservation(row: Row): Reservation {
     cancellationRequestedAt: dateTimeString(row, 'cancellation_requested_at'),
     cancellationRequestNote: optionalString(row, 'cancellation_request_note'),
     cancellationRequestResolvedAt: dateTimeString(row, 'cancellation_request_resolved_at'),
+    shopContactLogs: optionalString(row, 'shop_contact_logs'),
   }
 }
 
@@ -324,6 +355,9 @@ function mapQuestionnaire(row: Row): QuestionnaireData {
     staffCheckStatus: optionalString(row, 'staff_check_status') as QuestionnaireData['staffCheckStatus'],
     staffCheckNote: optionalString(row, 'staff_check_note'),
     submissionState: optionalString(row, 'submission_state') as QuestionnaireData['submissionState'],
+    participantStatus: (optionalString(row, 'participant_status') || undefined) as QuestionnaireData['participantStatus'],
+    participantStatusUpdatedAt: dateTimeString(row, 'participant_status_updated_at'),
+    participantStatusNote: optionalString(row, 'participant_status_note'),
   }
 }
 
@@ -357,6 +391,11 @@ function mapCustomer(row: Row): Customer {
     lastDiveDate: optionalString(row, 'last_dive_date'),
     lastDivePeriod: optionalString(row, 'last_dive_period'),
     dmConsent: optionalString(row, 'dm_consent'),
+    mergedIntoCustomerId: optionalString(row, 'merged_into_customer_id'),
+    mergedAt: dateTimeString(row, 'merged_at'),
+    mergedBy: optionalString(row, 'merged_by'),
+    visitCountReview: optionalString(row, 'visit_count_review'),
+    privacyRequestLogs: optionalString(row, 'privacy_request_logs'),
   }
 }
 
@@ -472,51 +511,70 @@ async function insertCountMarker(client: PoolClient, customerId: string, reserva
   return Boolean(result.rowCount)
 }
 
-function healthSummary(questionnaire: QuestionnaireData): string {
-  return [
-    questionnaire.heartDisease && '心臓疾患',
-    questionnaire.highBloodPressure && '高血圧',
-    questionnaire.respiratoryDisease && '呼吸器疾患',
-    questionnaire.earDisease && '耳の疾患',
-    questionnaire.epilepsy && 'てんかん',
-    questionnaire.diabetes && '糖尿病',
-    questionnaire.pregnant && '妊娠中',
-    questionnaire.panicDisorder && 'パニック障害',
-    questionnaire.medication && `服薬：${questionnaire.medicationName}`,
-    questionnaire.latexAllergy && 'ラテックスアレルギー',
-  ].filter(Boolean).join('、') || '特記なし'
-}
-
-function normalizedPhone(value: string): string {
-  return value.normalize('NFKC').replace(/\D/g, '')
-}
-
+/**
+ * 同一人物の可能性がある送信を直列化する。照合キー（メール・電話番号・氏名＋生年月日）ごとに
+ * トランザクションロックを取り、同時送信で同じ人の顧客を二重作成しないようにする。
+ */
 async function lockCustomerIdentity(client: PoolClient, form: QuestionnaireFormData): Promise<void> {
-  const email = (form.email ?? '').trim().toLocaleLowerCase('ja-JP')
-  const phoneIdentity = `${normalizedPhone(form.phone)}:${form.lastName}:${form.firstName}`
-  const keys = [email && `email:${email}`, `phone:${phoneIdentity}`].filter((key): key is string => Boolean(key)).sort()
+  const email = normalizeEmail(form.email)
+  const phone = normalizePhoneNumber(form.phone)
+  const birthDate = normalizeBirthDate(form.birthDate)
+  const name = normalizeName(form.lastName, form.firstName)
+  const kana = normalizeKana(form.lastNameKana, form.firstNameKana)
+  const keys = [
+    email && `email:${email}`,
+    phone && `phone:${phone}`,
+    birthDate && name && `person:${birthDate}:${name}`,
+    birthDate && kana && `kana:${birthDate}:${kana}`,
+  ].filter((key): key is string => Boolean(key)).sort()
   for (const key of keys) {
     await client.query("SELECT pg_advisory_xact_lock(hashtext('umibudou:customer-identity'), hashtext($1))", [key])
   }
 }
 
-async function findPublicIdentityConflict(client: PoolClient, form: QuestionnaireFormData): Promise<boolean> {
-  const email = (form.email ?? '').trim().toLocaleLowerCase('ja-JP')
-  if (email) {
-    const byEmail = await client.query(
-      "SELECT id FROM customers WHERE lower(btrim(email)) = $1 ORDER BY id LIMIT 1 FOR UPDATE",
-      [email],
-    )
-    if (byEmail.rowCount) return true
-  }
+/**
+ * 生年月日の候補検索に使うゼロ埋めなしの形（例：1990-1-1）。
+ * 台帳側の「1990/01/01」「1990年1月1日」もSQLで同じ形にして比べる。
+ */
+function looseBirthDate(value: string): string {
+  const normalized = normalizeBirthDate(value)
+  if (!normalized) return ''
+  const [year, month, day] = normalized.split('-')
+  return `${year}-${Number(month)}-${Number(day)}`
+}
 
-  const candidates = await client.query(
-    `SELECT id, phone FROM customers
-     WHERE btrim(email) = '' AND last_name = $1 AND first_name = $2
+/**
+ * 照合候補になりうる顧客（メール一致・電話番号の下9桁一致・生年月日一致）を行ロック付きで読み、
+ * 共通の照合ルール（customerMatching）で判定する。SQLは候補の絞り込みだけに使う。
+ */
+async function matchCustomerForQuestionnaire(client: PoolClient, form: QuestionnaireFormData): Promise<CustomerMatch> {
+  const email = normalizeEmail(form.email)
+  const phone = normalizePhoneNumber(form.phone)
+  const birthDate = looseBirthDate(form.birthDate)
+  const result = await client.query(
+    `SELECT customers.*, ${CUSTOMER_COUNT_SELECT} FROM customers
+     WHERE merged_into_customer_id IS NULL
+       AND (
+         ($1 <> '' AND lower(btrim(normalize(email, NFKC), E' \\t\\r\\n\\f')) = $1)
+         OR ($2 <> '' AND right(regexp_replace(normalize(phone, NFKC), '[^0-9]', '', 'g'), 9) = right($2, 9))
+         OR ($3 <> '' AND regexp_replace(
+               normalize(btrim(birth_date), NFKC),
+               '^([0-9]{4})[^0-9]+0?([0-9]{1,2})[^0-9]+0?([0-9]{1,2}).*$',
+               '\\1-\\2-\\3'
+             ) = $3)
+       )
      ORDER BY id FOR UPDATE`,
-    [form.lastName, form.firstName],
+    [email, phone, birthDate],
   )
-  return candidates.rows.some((row) => normalizedPhone(String(row.phone ?? '')) === normalizedPhone(form.phone))
+  return matchCustomer(result.rows.map(mapCustomer), form)
+}
+
+function reviewForMatch(match: CustomerMatch): { requiresStaffReview: boolean; notes: string } {
+  if (match.kind === 'review') return { requiresStaffReview: true, notes: reviewNote(match) }
+  if (match.kind === 'auto' && match.profileChanges.length > 0) {
+    return { requiresStaffReview: true, notes: profileChangeNote(match.customer.id, match.profileChanges) }
+  }
+  return { requiresStaffReview: false, notes: '' }
 }
 
 function questionnaireForInsert(
@@ -524,6 +582,7 @@ function questionnaireForInsert(
   reservation: Reservation,
   customerId: string | undefined,
   requiresStaffReview: boolean,
+  staffReviewNotes: string,
 ): Omit<QuestionnaireData, 'id'> {
   const submittedAt = new Date().toISOString()
   return {
@@ -549,9 +608,7 @@ function questionnaireForInsert(
     staffCheckStatus: '未確認',
     staffCheckNote: '',
     staffReviewStatus: requiresStaffReview ? '要対応' : '未確認',
-    staffReviewNotes: requiresStaffReview
-      ? '既存顧客情報と一致しました。本人確認後に顧客台帳へ反映してください。'
-      : '',
+    staffReviewNotes,
     submissionState: 'complete',
   }
 }
@@ -559,41 +616,93 @@ function questionnaireForInsert(
 async function createPublicCustomer(
   client: PoolClient,
   questionnaire: QuestionnaireData,
-  reservationId: string,
 ): Promise<Customer> {
   const id = await allocateCustomerId(client)
-  const customer: Customer = {
-    id,
-    lastName: questionnaire.lastName,
-    firstName: questionnaire.firstName,
-    lastNameKana: questionnaire.lastNameKana,
-    firstNameKana: questionnaire.firstNameKana,
-    phone: questionnaire.phone,
-    email: questionnaire.email ?? '',
-    lastVisit: questionnaire.submittedAt.slice(0, 10),
-    visitCount: 1,
-    countedReservationIds: JSON.stringify([reservationId]),
-    hasCCard: questionnaire.hasCCard,
-    cCardType: questionnaire.cCardType,
-    totalDives: questionnaire.totalDives,
-    healthNotes: healthSummary(questionnaire),
-    guideNotes: '',
-    registeredAt: questionnaire.submittedAt,
-    updatedAt: questionnaire.submittedAt,
-    birthDate: questionnaire.birthDate,
-    gender: questionnaire.gender,
-    postalCode: questionnaire.postalCode ?? '',
-    address: questionnaire.address,
-    emergencyName: questionnaire.emergencyName,
-    emergencyRelation: questionnaire.emergencyRelation,
-    emergencyPhone: questionnaire.emergencyPhone,
-    cCardOrg: questionnaire.cCardOrg,
-    lastDivePeriod: questionnaire.lastDivePeriod || questionnaire.lastDiveDate,
-    dmConsent: '',
-  }
+  const customer = newCustomerFromQuestionnaire(questionnaire, id)
   await insertEntity(client, 'customers', 'customer', customer, CUSTOMER_FIELDS as readonly string[])
-  await insertCountMarker(client, id, reservationId)
   return customer
+}
+
+/**
+ * 名簿追加済み・本人確認済みの問診票について来店回数を1回だけ加算する（Issue #96）。
+ * 問診票の行ロックで名簿追加と本人確認の順序を直列化し、どちらが後でも取りこぼさない。
+ */
+async function recordCheckinVisitInTransaction(
+  client: PoolClient,
+  questionnaireId: string,
+): Promise<CheckinVisitResult> {
+  const questionnaireResult = await client.query('SELECT * FROM questionnaires WHERE id = $1 FOR UPDATE', [questionnaireId])
+  if (!questionnaireResult.rows[0]) return 'unconfirmed'
+  const questionnaire = mapQuestionnaire(questionnaireResult.rows[0])
+  if (!hasConfirmedCustomer(questionnaire) || !questionnaire.customerId) return 'unconfirmed'
+  const checkedIn = await client.query('SELECT id, customer_id FROM roster_entries WHERE questionnaire_id = $1 LIMIT 1', [questionnaireId])
+  const entry = checkedIn.rows[0]
+  if (!entry) return 'not_checked_in'
+  const reservationResult = await client.query('SELECT * FROM reservations WHERE id = $1', [questionnaire.reservationId])
+  if (!reservationResult.rows[0]) return 'unconfirmed'
+  const reservation = mapReservation(reservationResult.rows[0])
+  const customer = await readCustomer(client, questionnaire.customerId, true)
+  if (!customer) return 'unconfirmed'
+  // 本人確認の前に受付した名簿は顧客IDが空欄。来店回数＝名簿の該当顧客IDの件数（DB設計編 No.21）にそろえるため、
+  // 顧客が決まった時点で問診票の顧客ID（docs/12 の正）を記録する。加算済みでも空欄なら埋めて収束させる。
+  if (entry.customer_id !== customer.id) await setRosterCustomer(client, String(entry.id), customer.id)
+  if (!await insertCountMarker(client, customer.id, reservation.id)) return 'already_counted'
+  const previous = normalizeVisitDate(customer.lastVisit)
+  const lastVisit = previous > reservation.diveDate ? previous : reservation.diveDate
+  await updateEntity(client, 'customers', 'customer', customer.id, {
+    visitCount: customer.visitCount + 1,
+    lastVisit,
+  }, CUSTOMER_FIELDS as readonly string[])
+  return 'counted'
+}
+
+export async function recordCheckinVisit(questionnaireId: string): Promise<CheckinVisitResult> {
+  return withTransaction((client) => recordCheckinVisitInTransaction(client, questionnaireId))
+}
+
+async function setRosterCustomer(client: PoolClient, rosterId: string, customerId: string): Promise<void> {
+  const result = await client.query('UPDATE roster_entries SET customer_id = $2 WHERE id = $1', [rosterId, customerId || null])
+  if (!result.rowCount) throw new Error(`Roster entry ${rosterId} not found`)
+  await enqueueSheets(client, 'roster', rosterId, 'upsert')
+}
+
+export async function updateRoster(id: string, data: Pick<RosterEntry, 'customerId'>): Promise<void> {
+  return withTransaction((client) => setRosterCustomer(client, id, data.customerId))
+}
+
+/** 照合ルールで自動紐付けした既存顧客へ、問診の申告と空欄補完を反映する。来店回数は受付時に加算する（docs/13） */
+async function applyAutoLinkedQuestionnaire(
+  client: PoolClient,
+  customer: Customer,
+  questionnaire: QuestionnaireData,
+): Promise<void> {
+  const delta = autoLinkedCustomerUpdate(customer, questionnaire)
+  const updatedAt = new Date().toISOString()
+  await updateEntity(
+    client, 'customers', 'customer', customer.id, { ...customer, ...delta, updatedAt },
+    CUSTOMER_FIELDS as readonly string[], { ...delta, updatedAt }, updatedAt,
+  )
+}
+
+async function lockReservationRow(client: PoolClient, reservationId: string): Promise<void> {
+  await client.query('SELECT * FROM reservations WHERE id = $1 FOR UPDATE', [reservationId])
+}
+
+/** 代表者本人の問診が顧客に紐付いたら、予約の顧客IDを代表者の顧客にする（未設定のときだけ） */
+async function linkReservationRepresentative(
+  client: PoolClient,
+  questionnaire: QuestionnaireData,
+  customerId: string,
+): Promise<void> {
+  const result = await client.query('SELECT * FROM reservations WHERE id = $1 FOR UPDATE', [questionnaire.reservationId])
+  if (!result.rows[0]) return
+  const reservation = mapReservation(result.rows[0])
+  if (reservation.customerId || reservation.customerIdManual || !isReservationRepresentative(reservation, questionnaire)) return
+  await client.query(
+    'UPDATE reservations SET customer_id = $1, updated_at = now() WHERE id = $2 AND customer_id IS NULL AND NOT customer_id_manual',
+    [customerId, reservation.id],
+  )
+  await enqueueSheets(client, 'reservation', reservation.id, 'upsert')
 }
 
 export async function getReservations(): Promise<Reservation[]> {
@@ -914,6 +1023,38 @@ export async function addCustomer(data: Customer): Promise<void> {
   })
 }
 
+/**
+ * スタッフの手動登録（Issue #141）。照合と追加の間に他の登録が割り込まないよう、
+ * 手動登録どうしは共通のロックで、問診からの登録とは照合キーごとのロック（lockCustomerIdentity）で直列化する。
+ */
+export async function addCustomerUnlessDuplicate<T>(
+  data: Customer,
+  findDuplicates: (customers: Customer[]) => T[],
+): Promise<{ status: 'created' } | { status: 'duplicate'; candidates: T[] }> {
+  return withTransaction(async (client) => {
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('umibudou:customer-registration'), hashtext('manual'))")
+    await lockCustomerIdentity(client, data as unknown as QuestionnaireFormData)
+    const result = await client.query(`SELECT customers.*, ${CUSTOMER_COUNT_SELECT} FROM customers ORDER BY id`)
+    const candidates = findDuplicates(result.rows.map(mapCustomer))
+    if (candidates.length > 0) return { status: 'duplicate' as const, candidates }
+    await insertEntity(client, 'customers', 'customer', data, CUSTOMER_FIELDS as readonly string[])
+    await syncCustomerMarkers(client, data.id, parseIdList(data.countedReservationIds))
+    return { status: 'created' as const }
+  })
+}
+
+async function updateLockedCustomer(client: PoolClient, existing: Customer, data: Partial<Customer>): Promise<void> {
+  const updatedAt = typeof data.updatedAt === 'string' ? data.updatedAt : new Date().toISOString()
+  const updated: Customer = { ...existing, ...data, updatedAt }
+  await updateEntity(client, 'customers', 'customer', existing.id, updated, CUSTOMER_FIELDS as readonly string[], {
+    ...data,
+    updatedAt,
+  }, updatedAt)
+  if (data.countedReservationIds !== undefined) {
+    await syncCustomerMarkers(client, existing.id, parseIdList(data.countedReservationIds))
+  }
+}
+
 export async function updateCustomer(
   id: string,
   data: Partial<Customer>,
@@ -925,16 +1066,51 @@ export async function updateCustomer(
     if (expectedUpdatedAt !== undefined && (existing.updatedAt ?? '') !== expectedUpdatedAt) {
       throw new DataStoreConflictError()
     }
-    const updatedAt = typeof data.updatedAt === 'string' ? data.updatedAt : new Date().toISOString()
-    const updated: Customer = { ...existing, ...data, updatedAt }
-    await updateEntity(client, 'customers', 'customer', id, updated, CUSTOMER_FIELDS as readonly string[], {
-      ...data,
-      updatedAt,
-    }, updatedAt)
-    if (data.countedReservationIds !== undefined) {
-      await syncCustomerMarkers(client, id, parseIdList(data.countedReservationIds))
-    }
+    await updateLockedCustomer(client, existing, data)
   })
+}
+
+export async function updateVisitReview<T>(
+  id: string,
+  decide: (current: Customer | undefined, roster: RosterEntry[], questionnaires: QuestionnaireData[]) => {
+    result: T
+    update?: Partial<Customer>
+  },
+): Promise<T> {
+  try {
+    return await withTransaction(async (client) => {
+      // 行ロックだけでは、新規受付や別の顧客からの付け替えが照合後に割り込める。
+      // 先に問診・名簿の書き込みを止め、顧客との逆順ロックが長く待たないようにする。
+      await client.query('LOCK TABLE questionnaires, roster_entries IN SHARE MODE NOWAIT')
+      await client.query("SET LOCAL lock_timeout = '1s'")
+      const current = await readCustomer(client, id, true)
+      if (!current) return decide(undefined, [], []).result
+
+      const roster = await client.query(`
+        SELECT r.*
+        FROM roster_entries r
+        JOIN questionnaires q ON q.id = r.questionnaire_id
+        WHERE r.customer_id = $1 OR q.customer_id = $1
+        ORDER BY r.checked_in_at DESC, r.id
+      `, [id])
+      const questionnaires = await client.query(`
+        SELECT q.*
+        FROM questionnaires q
+        WHERE q.customer_id = $1 OR EXISTS (
+          SELECT 1 FROM roster_entries r WHERE r.questionnaire_id = q.id AND r.customer_id = $1
+        )
+      `, [id])
+      const { result, update } = decide(current, roster.rows.map(mapRosterEntry), questionnaires.rows.map(mapQuestionnaire))
+      if (update) await updateLockedCustomer(client, current, update)
+      return result
+    })
+  } catch (error) {
+    if (typeof error === 'object' && error !== null && 'code' in error &&
+      (error.code === '55P03' || error.code === '40P01')) {
+      throw new DataStoreConflictError()
+    }
+    throw error
+  }
 }
 
 async function submitQuestionnaire(
@@ -988,7 +1164,7 @@ async function submitQuestionnaire(
         ? Math.max(1, Math.floor(reservation.guestCount))
         : 1
       const countResult = await client.query(
-        'SELECT COUNT(*) AS count FROM questionnaires WHERE reservation_id = $1',
+        "SELECT COUNT(*) AS count FROM questionnaires WHERE reservation_id = $1 AND COALESCE(NULLIF(participant_status, ''), 'active') = 'active'",
         [reservation.id],
       )
       if (Number(countResult.rows[0]?.count ?? 0) >= capacity) {
@@ -997,22 +1173,29 @@ async function submitQuestionnaire(
     }
 
     await lockCustomerIdentity(client, input.formData)
-    const requiresStaffReview = await findPublicIdentityConflict(client, input.formData)
-    const questionnaireBase = questionnaireForInsert(input, reservation, undefined, requiresStaffReview)
+    const match = await matchCustomerForQuestionnaire(client, input.formData)
+    const { requiresStaffReview, notes } = reviewForMatch(match)
+    const questionnaireBase = questionnaireForInsert(input, reservation, undefined, requiresStaffReview, notes)
     const questionnaire: QuestionnaireData = {
       ...questionnaireBase,
       id: await allocateQuestionnaireId(client),
     }
 
-    let createdCustomer: Customer | undefined
-    if (!requiresStaffReview) {
-      createdCustomer = await createPublicCustomer(client, questionnaire, input.reservationId)
+    // 本人確認待ち（review）は顧客ID空欄のまま保存し、スタッフが反映先を決めるまで台帳を変更しない。
+    if (match.kind === 'new') {
+      const createdCustomer = await createPublicCustomer(client, questionnaire)
       questionnaire.customerId = createdCustomer.id
+    } else if (match.kind === 'auto') {
+      await applyAutoLinkedQuestionnaire(client, match.customer, questionnaire)
+      questionnaire.customerId = match.customer.id
     }
 
     // Insert the final questionnaire only after the customer has been created so its FK is valid.
     await insertEntity(client, 'questionnaires', 'questionnaire', questionnaire, QUESTIONNAIRE_FIELDS as readonly string[])
     await linkQuestionnaire(client, questionnaire)
+    if (questionnaire.customerId) {
+      await linkReservationRepresentative(client, questionnaire, questionnaire.customerId)
+    }
 
     return {
       status: 'saved',
@@ -1042,12 +1225,16 @@ export async function resolveQuestionnaireForCustomer(
     const questionnaireResult = await client.query('SELECT * FROM questionnaires WHERE id = $1 FOR UPDATE', [questionnaireId])
     if (!questionnaireResult.rows[0]) return { status: 'not_found' }
     const questionnaire = mapQuestionnaire(questionnaireResult.rows[0])
-    if (questionnaire.customerId && questionnaire.customerId !== customerId) return { status: 'customer_conflict' }
+    if (questionnaire.customerId && questionnaire.customerId !== customerId) {
+      return { status: 'customer_conflict', customerId: questionnaire.customerId }
+    }
     if (questionnaire.customerId === customerId && questionnaire.staffReviewStatus !== '要対応') {
       return { status: 'resolved', questionnaire }
     }
     if (questionnaire.staffReviewStatus !== '要対応') return { status: 'not_pending' }
 
+    // 問診送信と同じ順（予約 → 顧客 → 採番）でロックし、同じ予約への同時送信とデッドロックしない。
+    await lockReservationRow(client, questionnaire.reservationId)
     const customer = await readCustomer(client, customerId, true)
     if (!customer) return { status: 'customer_not_found' }
     const notes = `本人確認済み。顧客ID ${customerId} へ反映しました。`
@@ -1061,40 +1248,313 @@ export async function resolveQuestionnaireForCustomer(
     )
     if (!updateResult.rows[0]) return { status: 'not_pending' }
 
-    const visitCounted = await insertCountMarker(client, customerId, questionnaire.reservationId)
-    const visitDate = questionnaire.submittedAt.slice(0, 10)
-    const resolvedCustomer: Customer = {
-      ...customer,
-      lastName: questionnaire.lastName,
-      firstName: questionnaire.firstName,
-      lastNameKana: questionnaire.lastNameKana,
-      firstNameKana: questionnaire.firstNameKana,
-      birthDate: questionnaire.birthDate,
-      gender: questionnaire.gender,
-      postalCode: questionnaire.postalCode,
-      address: questionnaire.address,
-      phone: questionnaire.phone,
-      email: questionnaire.email ?? customer.email,
-      emergencyName: questionnaire.emergencyName,
-      emergencyRelation: questionnaire.emergencyRelation,
-      emergencyPhone: questionnaire.emergencyPhone,
-      healthNotes: healthSummary(questionnaire),
-      hasCCard: questionnaire.hasCCard,
-      cCardType: questionnaire.cCardType,
-      cCardOrg: questionnaire.cCardOrg,
-      totalDives: questionnaire.totalDives,
-      lastDivePeriod: questionnaire.lastDivePeriod || questionnaire.lastDiveDate,
-      visitCount: customer.visitCount + (visitCounted ? 1 : 0),
-      lastVisit: customer.lastVisit > visitDate ? customer.lastVisit : visitDate,
-      updatedAt: new Date().toISOString(),
-      countedReservationIds: JSON.stringify([
-        ...Array.from(new Set([...parseIdList(customer.countedReservationIds), questionnaire.reservationId])),
-      ]),
-    }
-    await updateEntity(client, 'customers', 'customer', customerId, resolvedCustomer, CUSTOMER_FIELDS as readonly string[])
+    // スタッフが本人確認した反映なので、プロフィールも問診の値で更新する（docs/12）。
+    // 来店回数は本人確認では加算しない。受付（名簿追加）済みなら下で1回だけ加算する（docs/13）。
+    const linked = await client.query('SELECT * FROM questionnaires WHERE customer_id = $1', [customerId])
+    const delta = staffConfirmedCustomerUpdate(customer, questionnaire, linked.rows.map(mapQuestionnaire))
+    const updatedAt = new Date().toISOString()
+    await updateEntity(
+      client, 'customers', 'customer', customerId, { ...customer, ...delta, updatedAt },
+      CUSTOMER_FIELDS as readonly string[], { ...delta, updatedAt }, updatedAt,
+    )
+    await linkReservationRepresentative(client, questionnaire, customerId)
     const resolvedQuestionnaire = mapQuestionnaire(updateResult.rows[0])
     await enqueueSheets(client, 'questionnaire', questionnaireId, 'upsert')
+    await recordCheckinVisitInTransaction(client, questionnaireId)
     return { status: 'resolved', questionnaire: resolvedQuestionnaire }
+  })
+}
+
+/**
+ * 本人確認の結果「既存顧客とは別人」と判断した問診を、新規顧客として台帳へ登録する。
+ * 顧客IDを先に問診票へ記録しないため、トランザクション内で採番・登録・確認済みへの更新をまとめて行う。
+ */
+export async function registerQuestionnaireAsNewCustomer(
+  questionnaireId: string,
+): Promise<QuestionnaireResolutionResult> {
+  return withTransaction(async (client) => {
+    const questionnaireResult = await client.query('SELECT * FROM questionnaires WHERE id = $1 FOR UPDATE', [questionnaireId])
+    if (!questionnaireResult.rows[0]) return { status: 'not_found' }
+    const questionnaire = mapQuestionnaire(questionnaireResult.rows[0])
+    if (questionnaire.staffReviewStatus !== '要対応') return { status: 'not_pending' }
+    if (questionnaire.customerId) return { status: 'customer_conflict', customerId: questionnaire.customerId }
+
+    // 問診送信と同じ順（予約 → 顧客 → 採番）でロックし、同じ予約への同時送信とデッドロックしない。
+    await lockReservationRow(client, questionnaire.reservationId)
+    const customer = await createPublicCustomer(client, questionnaire)
+    const updateResult = await client.query(
+      `UPDATE questionnaires SET customer_id = $1, staff_review_status = '確認済',
+         staff_review_notes = $2, updated_at = now()
+       WHERE id = $3 AND staff_review_status = '要対応' AND customer_id IS NULL
+       RETURNING *`,
+      [customer.id, `本人確認の結果、新規顧客 ${customer.id} として登録しました。`, questionnaireId],
+    )
+    if (!updateResult.rows[0]) throw new Error('Questionnaire changed while registering a new customer')
+    await linkReservationRepresentative(client, questionnaire, customer.id)
+    await enqueueSheets(client, 'questionnaire', questionnaireId, 'upsert')
+    // 新規登録では来店回数を加算しない。先に名簿へ追加（受付）済みなら、ここで1回だけ加算する（docs/13）。
+    await recordCheckinVisitInTransaction(client, questionnaireId)
+    return { status: 'resolved', questionnaire: mapQuestionnaire(updateResult.rows[0]) }
+  })
+}
+
+/**
+ * 誤って紐付けた問診票の顧客を別顧客（または新規顧客）へ付け替える（Issue #107）。
+ * 元の顧客からは同じ予約の他問診が残っていない場合のみ来店加算を取り消し、
+ * 当該問診が受付（名簿追加）済みなら新顧客へ名簿と来店回数を反映する。
+ */
+export async function reassignQuestionnaireCustomer(
+  questionnaireId: string,
+  target: QuestionnaireReassignTarget,
+): Promise<QuestionnaireReassignResult> {
+  return withTransaction(async (client) => {
+    const questionnaireResult = await client.query(
+      'SELECT * FROM questionnaires WHERE id = $1 FOR UPDATE',
+      [questionnaireId],
+    )
+    if (!questionnaireResult.rows[0]) return { status: 'not_found' }
+    const questionnaire = mapQuestionnaire(questionnaireResult.rows[0])
+    const previousCustomerId = questionnaire.customerId
+    if (!previousCustomerId) return { status: 'not_linked' }
+    if ('customerId' in target && target.customerId === previousCustomerId) {
+      return { status: 'same_customer' }
+    }
+
+    // デッドロック防止のため予約 → 顧客（ID昇順）の順でロックする。
+    const reservationResult = await client.query(
+      'SELECT * FROM reservations WHERE id = $1 FOR UPDATE',
+      [questionnaire.reservationId],
+    )
+    const reservation = reservationResult.rows[0] ? mapReservation(reservationResult.rows[0]) : undefined
+
+    let previousCustomer: Customer | undefined
+    let targetCustomer: Customer | undefined
+    if ('customerId' in target) {
+      const lockIds = [previousCustomerId, target.customerId].sort()
+      const locked = new Map<string, Customer>()
+      for (const id of lockIds) {
+        const c = await readCustomer(client, id, true)
+        if (c) locked.set(id, c)
+      }
+      previousCustomer = locked.get(previousCustomerId)
+      targetCustomer = locked.get(target.customerId)
+      if (!targetCustomer) return { status: 'customer_not_found' }
+    } else {
+      previousCustomer = await readCustomer(client, previousCustomerId, true)
+    }
+
+    const remainingResult = await client.query(
+      'SELECT id, reservation_id, submitted_at FROM questionnaires WHERE customer_id = $1 AND id <> $2',
+      [previousCustomerId, questionnaireId],
+    )
+    const remainingForPrevious = remainingResult.rows.map((row) => ({
+      id: stringValue(row, 'id'),
+      reservationId: stringValue(row, 'reservation_id'),
+      submittedAt: dateTimeString(row, 'submitted_at') ?? '',
+    }))
+    const hasOtherInSameReservation = remainingForPrevious.some(
+      (q) => q.reservationId === questionnaire.reservationId,
+    )
+
+    const now = new Date().toISOString()
+    let newCustomerId: string
+    if ('createCustomer' in target) {
+      const created = await createPublicCustomer(client, questionnaire)
+      newCustomerId = created.id
+    } else {
+      newCustomerId = target.customerId
+      const linked = await client.query('SELECT * FROM questionnaires WHERE customer_id = $1', [newCustomerId])
+      const targetDelta = staffConfirmedCustomerUpdate(
+        targetCustomer!,
+        questionnaire,
+        linked.rows.map(mapQuestionnaire),
+      )
+      await updateEntity(
+        client,
+        'customers',
+        'customer',
+        newCustomerId,
+        { ...targetCustomer!, ...targetDelta, updatedAt: now },
+        CUSTOMER_FIELDS as readonly string[],
+        { ...targetDelta, updatedAt: now },
+        now,
+      )
+    }
+
+    if (previousCustomer) {
+      const { removedCount, delta } = revertReservationVisit(
+        previousCustomer,
+        questionnaire.reservationId,
+        remainingForPrevious,
+      )
+      if (removedCount) {
+        await client.query(
+          'DELETE FROM customer_reservation_counts WHERE customer_id = $1 AND reservation_id = $2',
+          [previousCustomerId, questionnaire.reservationId],
+        )
+        await updateEntity(
+          client,
+          'customers',
+          'customer',
+          previousCustomerId,
+          { ...previousCustomer, ...delta, updatedAt: now },
+          CUSTOMER_FIELDS as readonly string[],
+          { ...delta, updatedAt: now },
+          now,
+        )
+      }
+    }
+
+    const notes = `顧客の紐付けを ${previousCustomerId} から ${newCustomerId} へ付け替えました。元顧客（${previousCustomerId}）のプロフィール・申告内容は必要に応じて顧客詳細で手修正してください。`
+    const updateResult = await client.query(
+      `UPDATE questionnaires
+         SET customer_id = $1, staff_review_status = '確認済',
+             staff_review_notes = $2, updated_at = now()
+       WHERE id = $3
+       RETURNING *`,
+      [newCustomerId, notes, questionnaireId],
+    )
+    if (!updateResult.rows[0]) throw new Error('Failed to reassign questionnaire')
+
+    if (reservation && !reservation.customerIdManual && reservation.customerId === previousCustomerId && !hasOtherInSameReservation) {
+      const nextRepId = isReservationRepresentative(reservation, questionnaire) ? newCustomerId : null
+      await client.query(
+        'UPDATE reservations SET customer_id = $1, updated_at = now() WHERE id = $2',
+        [nextRepId, reservation.id],
+      )
+      await enqueueSheets(client, 'reservation', reservation.id, 'upsert')
+    } else if (reservation && !reservation.customerIdManual && !reservation.customerId && isReservationRepresentative(reservation, questionnaire)) {
+      await client.query(
+        'UPDATE reservations SET customer_id = $1, updated_at = now() WHERE id = $2',
+        [newCustomerId, reservation.id],
+      )
+      await enqueueSheets(client, 'reservation', reservation.id, 'upsert')
+    }
+
+    await enqueueSheets(client, 'questionnaire', questionnaireId, 'upsert')
+    // すでに名簿へ追加（受付）済みの問診なら、名簿の顧客IDを新顧客へ直し来店回数を1回加算する。
+    await recordCheckinVisitInTransaction(client, questionnaireId)
+    return {
+      status: 'reassigned',
+      questionnaire: mapQuestionnaire(updateResult.rows[0]),
+      previousCustomerId,
+      newCustomerId,
+    }
+  })
+}
+
+/**
+ * 重複した顧客を1人に統合する（Issue #106）。
+ * 問診票・予約・受付名簿・処理済み予約ID（customer_reservation_counts）を残す顧客へ付け替え、
+ * 来店回数・最終来店日・ガイドメモを更新し、統合元は削除せず統合済みとして無効化する。
+ */
+export async function mergeCustomers(
+  targetCustomerId: string,
+  sourceCustomerId: string,
+  mergedBy: string,
+): Promise<CustomerMergeResult> {
+  if (targetCustomerId === sourceCustomerId) {
+    return { status: 'same_customer' }
+  }
+  return withTransaction(async (client) => {
+    const lockIds = [targetCustomerId, sourceCustomerId].sort()
+    const locked = new Map<string, Customer>()
+    for (const id of lockIds) {
+      const customer = await readCustomer(client, id, true)
+      if (customer) locked.set(id, customer)
+    }
+    const target = locked.get(targetCustomerId)
+    const source = locked.get(sourceCustomerId)
+    if (!target || !source) return { status: 'not_found' }
+    if (target.mergedIntoCustomerId || source.mergedIntoCustomerId) {
+      return { status: 'already_merged' }
+    }
+
+    const movedQResult = await client.query(
+      'UPDATE questionnaires SET customer_id = $1, updated_at = now() WHERE customer_id = $2 RETURNING id',
+      [targetCustomerId, sourceCustomerId],
+    )
+    const movedRResult = await client.query(
+      'UPDATE reservations SET customer_id = $1, updated_at = now() WHERE customer_id = $2 RETURNING id',
+      [targetCustomerId, sourceCustomerId],
+    )
+    const movedRosterResult = await client.query(
+      'UPDATE roster_entries SET customer_id = $1 WHERE customer_id = $2 RETURNING id',
+      [targetCustomerId, sourceCustomerId],
+    )
+
+    await client.query(
+      `INSERT INTO customer_reservation_counts (customer_id, reservation_id, counted_at)
+       SELECT $1, reservation_id, counted_at
+       FROM customer_reservation_counts
+       WHERE customer_id = $2
+       ON CONFLICT (customer_id, reservation_id) DO NOTHING`,
+      [targetCustomerId, sourceCustomerId],
+    )
+    await client.query(
+      'DELETE FROM customer_reservation_counts WHERE customer_id = $1',
+      [sourceCustomerId],
+    )
+
+    const targetQResult = await client.query(
+      'SELECT id, reservation_id, submitted_at FROM questionnaires WHERE customer_id = $1',
+      [targetCustomerId],
+    )
+    const targetQuestionnaires = targetQResult.rows.map((row) => ({
+      id: stringValue(row, 'id'),
+      reservationId: stringValue(row, 'reservation_id'),
+      submittedAt: dateTimeString(row, 'submitted_at') ?? '',
+    }))
+
+    const { delta: targetDelta, mergedReservationIds } = buildMergedCustomerUpdate(
+      target,
+      source,
+      targetQuestionnaires,
+    )
+    const now = new Date().toISOString()
+    const updatedTarget: Customer = { ...target, ...targetDelta, updatedAt: now }
+    await updateEntity(
+      client,
+      'customers',
+      'customer',
+      targetCustomerId,
+      updatedTarget,
+      CUSTOMER_FIELDS as readonly string[],
+      { ...targetDelta, updatedAt: now },
+      now,
+    )
+    await syncCustomerMarkers(client, targetCustomerId, mergedReservationIds)
+
+    const sourcePatch = buildMergedSourcePatch(targetCustomerId, mergedBy, now)
+    const updatedSource: Customer = { ...source, ...sourcePatch }
+    await updateEntity(
+      client,
+      'customers',
+      'customer',
+      sourceCustomerId,
+      updatedSource,
+      CUSTOMER_FIELDS as readonly string[],
+      sourcePatch,
+      now,
+    )
+
+    for (const row of movedQResult.rows) {
+      await enqueueSheets(client, 'questionnaire', stringValue(row, 'id'), 'upsert')
+    }
+    for (const row of movedRResult.rows) {
+      await enqueueSheets(client, 'reservation', stringValue(row, 'id'), 'upsert')
+    }
+    for (const row of movedRosterResult.rows) {
+      await enqueueSheets(client, 'roster', stringValue(row, 'id'), 'upsert')
+    }
+
+    return {
+      status: 'merged',
+      target: updatedTarget,
+      source: updatedSource,
+      movedQuestionnaires: movedQResult.rowCount ?? movedQResult.rows.length,
+      movedReservations: movedRResult.rowCount ?? movedRResult.rows.length,
+    }
   })
 }
 

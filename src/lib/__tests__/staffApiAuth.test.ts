@@ -11,7 +11,7 @@ const dependencies = vi.hoisted(() => ({
     getCustomers: vi.fn(), searchCustomers: vi.fn(), addCustomer: vi.fn(), updateCustomer: vi.fn(),
     getReservations: vi.fn(), updateReservation: vi.fn(), addReservation: vi.fn(),
     getQuestionnaires: vi.fn(), searchQuestionnaires: vi.fn(), getQuestionnaireById: vi.fn(),
-    addQuestionnaire: vi.fn(), updateQuestionnaire: vi.fn(), getRoster: vi.fn(), addRoster: vi.fn(),
+    addQuestionnaire: vi.fn(), updateQuestionnaire: vi.fn(), getRoster: vi.fn(), addRoster: vi.fn(), updateRoster: vi.fn(),
   },
   lock: vi.fn(), initializeSheets: vi.fn(), importBookings: vi.fn(),
   listHandoffs: vi.fn(), enqueueHandoff: vi.fn(), dismissHandoff: vi.fn(),
@@ -27,6 +27,8 @@ vi.mock('@/lib/googleFormImport', () => ({ importGoogleFormBookings: dependencie
 vi.mock('@/lib/listReads', () => ({
   getReservationsForList: () => dependencies.store.getReservations(),
   getQuestionnairesForList: () => dependencies.store.getQuestionnaires(),
+  getRosterForList: () => dependencies.store.getRoster(),
+  getCustomersForList: () => dependencies.store.getCustomers(),
 }))
 vi.mock('@/lib/checkinHandoffStore', () => ({
   listCheckinHandoffs: dependencies.listHandoffs,
@@ -37,6 +39,8 @@ vi.mock('@/lib/checkinHandoffStore', () => ({
 
 
 import * as customers from '@/app/api/customers/route'
+import * as customerMerge from '@/app/api/customers/merge/route'
+import * as visitReview from '@/app/api/customers/visit-review/route'
 import * as roster from '@/app/api/roster/route'
 import * as setup from '@/app/api/setup/route'
 import * as urls from '@/app/api/reservations/questionnaire-url/route'
@@ -44,14 +48,20 @@ import * as reservations from '@/app/api/reservations/route'
 import * as reservationImport from '@/app/api/reservations/import/route'
 import * as reservationEmailRetry from '@/app/api/reservations/email-retry/route'
 import * as questionnaires from '@/app/api/questionnaires/route'
+import * as questionnaireReassign from '@/app/api/questionnaires/reassign/route'
+import * as questionnaireSummary from '@/app/api/questionnaires/summary/route'
 import * as checkin from '@/app/api/questionnaires/checkin/route'
+import * as visitHistory from '@/app/api/questionnaires/visit-history/route'
 import * as handoff from '@/app/api/checkin-handoff/route'
 
 const secret = 'staff-api-test-secret-never-use-in-production'
 const actions = [
   { path: '/api/customers', method: 'GET', handler: customers.GET, status: 200 },
-  { path: '/api/customers', method: 'POST', handler: customers.POST, body: {}, status: 200 },
+  { path: '/api/customers', method: 'POST', handler: customers.POST, body: {}, status: 400 },
   { path: '/api/customers', method: 'PATCH', handler: customers.PATCH, body: { id: 'missing' }, status: 404 },
+  { path: '/api/customers/merge', method: 'POST', handler: customerMerge.POST, body: {}, status: 400 },
+  { path: '/api/customers/visit-review', method: 'GET', handler: visitReview.GET, status: 200 },
+  { path: '/api/customers/visit-review', method: 'POST', handler: visitReview.POST, body: {}, status: 400 },
   { path: '/api/roster', method: 'GET', handler: roster.GET, status: 200 },
   { path: '/api/roster', method: 'POST', handler: roster.POST, body: { questionnaireId: 'missing', method: '手動照合' }, status: 404 },
   { path: '/api/setup', method: 'POST', handler: setup.POST, body: {}, status: 200 },
@@ -65,7 +75,10 @@ const actions = [
   { path: '/api/questionnaires', method: 'GET', handler: questionnaires.GET, status: 200 },
   { path: '/api/questionnaires', method: 'POST', handler: questionnaires.POST, body: null, status: 400 },
   { path: '/api/questionnaires', method: 'PATCH', handler: questionnaires.PATCH, body: {}, status: 400 },
+  { path: '/api/questionnaires/reassign', method: 'POST', handler: questionnaireReassign.POST, body: {}, status: 400 },
+  { path: '/api/questionnaires/summary', method: 'GET', handler: questionnaireSummary.GET, status: 200 },
   { path: '/api/questionnaires/checkin', method: 'GET', handler: checkin.GET, status: 400 }, { path: '/api/questionnaires/checkin', method: 'POST', handler: checkin.POST, body: {}, status: 400 },
+  { path: '/api/questionnaires/visit-history', method: 'GET', handler: visitHistory.GET, status: 400 },
   { path: '/api/checkin-handoff', method: 'GET', handler: handoff.GET, status: 200 },
   { path: '/api/checkin-handoff', method: 'POST', handler: handoff.POST, body: {}, status: 400 },
   { path: '/api/checkin-handoff', method: 'DELETE', handler: handoff.DELETE, body: {}, status: 400 },
@@ -206,8 +219,9 @@ it('classifies every exported API operation so a newly added route cannot silent
     // 招待なしのスタッフ登録申請。作成されたアカウントは管理者の承認までログインできない。
     // GETは初期設定コード欄を出すかどうかだけを返す。
     'GET /api/auth/register', 'POST /api/auth/register',
-    // 管理APIは各ハンドラー内でrequireAdminSessionを実行するため、認証分類上明示する。
+    // 管理APIは各ハンドラー内でrequirePermission / requireAdminSessionを実行するため、認証分類上明示する。
     'GET /api/auth/staff', 'PATCH /api/auth/staff', 'DELETE /api/auth/staff',
+    'GET /api/auth/roles', 'POST /api/auth/roles', 'PATCH /api/auth/roles', 'DELETE /api/auth/roles',
     'POST /api/public/bookings', 'GET /api/public/questionnaires', 'POST /api/public/questionnaires',
     'POST /api/public/checkin-qr',
     // お客様のキャンセル申請。予約番号と推測困難な確認コードの両方で本人確認し、申請だけではキャンセルを成立させない。

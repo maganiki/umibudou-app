@@ -94,19 +94,20 @@ PostgreSQLを設定してからマイグレーションを実行し、初期管�
 npm run db:migrate
 ```
 
-最初の管理者は次のどちらかで作成します。
+最初の管理者（オーナー）は次のどちらかで作成します。
 
-- **登録画面から作る：** `ADMIN_SETUP_CODE`（16文字以上）を設定すると、有効な管理者が1人もいない間だけ、ログイン画面の「アカウント作成」に「初期設定コード」欄が表示されます。正しいコードを入力して登録すると、承認済みの管理者として作成され、そのままログインできます。管理者ができると欄は表示されなくなります。
+- **登録画面から作る：** `ADMIN_SETUP_CODE`（16文字以上）を設定すると、有効なオーナーが1人もいない間だけ、ログイン画面の「アカウント作成」に「初期設定コード」欄が表示されます。正しいコードを入力して登録すると、承認済みのオーナーとして作成され、そのままログインできます。オーナーができると欄は表示されなくなります。
 - **環境変数から移行する：** `STAFF_CREDENTIALS` と `STAFF_ADMIN_EMAIL` に同じ既存管理者のメールアドレスを設定してログインすると、そのアカウントがscryptハッシュ付きで `staff_users` へ移行され、以後はDBのアカウントを使用します。
 
-スタッフはログイン画面で氏名・メールアドレス・5文字以上のパスワードを登録し、管理者がスタッフ管理画面の「承認待ち」欄で承認します。
+スタッフはログイン画面で氏名・希望役職・メールアドレス・5文字以上のパスワードを登録し、管理者がスタッフ管理画面の「承認待ち」欄で役職を確認して承認します。
 
-- 登録したアカウントの権限は常にスタッフで、承認されるまでログインできません。管理者権限は承認後に既存の管理者が付与します。
+- 登録したアカウントは希望役職のみ記録され、承認されるまで権限は付与されずログインできません。管理者が承認時に付与する役職を決定します。
+- 登録画面の希望役職にオーナーは表示しません。オーナー権限を付与できるのは既存のオーナーだけです（例外は上の初期設定コードによる最初の1人）。
 - 登録の回数は、全体で1時間に30回まで、Vercel上では同じ送信元から1時間に5回までに制限しています。入力ミスは回数に数えません。
-- 管理者はスタッフの承認・却下（承認待ちの削除）、権限変更、停止・再開ができます。
-- 最後に残った有効な管理者は停止・降格できません。
-- `RESEND_API_KEY`、`EMAIL_FROM`、`APP_BASE_URL`を設定すると、承認時に登録メールアドレス・ログインURLを含む案内メールを送信します。パスワードは安全上送信しません。未設定・送信失敗時も承認は完了し、画面に警告を表示します。
-- `STAFF_CREDENTIALS` と `STAFF_ADMIN_EMAIL` は移行完了後に、`ADMIN_SETUP_CODE` は管理者作成後に本番環境から削除してください。パスワードの平文をリポジトリへ保存しないでください。
+- 管理者はスタッフの承認・却下（承認待ちの削除）、役職変更、停止・再開、およびカスタム役職の作成・編集・削除ができます。
+- 最後に残った有効なオーナーは停止・降格できません。
+- `RESEND_API_KEY`、`EMAIL_FROM`、`APP_BASE_URL`を設定すると、承認時に登録メールアドレス・役職・ログインURLを含む案内メールを送信します。パスワードは安全上送信しません。未設定・送信失敗時も承認は完了し、画面に警告を表示します。
+- `STAFF_CREDENTIALS` と `STAFF_ADMIN_EMAIL` は移行完了後に、`ADMIN_SETUP_CODE` はオーナー作成後に本番環境から削除してください。パスワードの平文をリポジトリへ保存しないでください。
 
 実装の認証境界とAPI一覧は [スタッフ認証仕様](docs/security/staff-auth.md) を参照してください。
 
@@ -188,7 +189,7 @@ Vercel ダッシュボード → Settings → Environment Variables で以下を
 |---|---|
 | `STAFF_CREDENTIALS` | `staff@okidive.com:pass\|staff2@okidive.com:pass2` |
 | `STAFF_ADMIN_EMAIL` | 初回移行する管理者メール |
-| `ADMIN_SETUP_CODE` | 最初の管理者を登録画面から作るための初期設定コード（16文字以上。管理者作成後は削除可） |
+| `ADMIN_SETUP_CODE` | 最初のオーナーを登録画面から作るための初期設定コード（16文字以上。オーナー作成後は削除可） |
 | `DATABASE_URL` | PostgreSQL接続URL |
 | `DATA_STORE` | 主保存先をPostgreSQLにする場合は`postgres` |
 | `SESSION_SECRET` | ランダム 32 バイト hex |
@@ -201,6 +202,16 @@ Vercel ダッシュボード → Settings → Environment Variables で以下を
 | `GOOGLE_SPREADSHEET_ID` | スプレッドシート ID |
 | `SHEETS_SYNC_ENABLED` | PostgreSQLからSheetsへ同期する場合だけ`true` |
 
+### PostgreSQL の統合テスト
+
+名寄せ・本人確認の SQL と同時実行は、実際の PostgreSQL で確かめます（Docker が必要）。
+
+```
+npm run test:postgres
+```
+
+使い捨ての Postgres 16 を起動してテストし、終わったら削除します。開発用のDBには触れません。詳しくは `docs/12_顧客照合と台帳更新ルール.md` の「6. テスト」を参照してください。
+
 ### GitHub Actions による自動チェック
 
 `.github/workflows/ci.yml` により、`main` 向けのPull Requestと`main`へのpushで、次の処理を自動実行します。
@@ -210,8 +221,9 @@ Vercel ダッシュボード → Settings → Environment Variables で以下を
 3. `npm run lint` によるLint
 4. `npm run typecheck` による型チェック
 5. `npm test` による回帰テスト
-6. `npm run build` による本番ビルド確認
-7. `npm run test:security` による使い捨てJSONデータでのHTTP検証
+6. `npm run test:postgres` による PostgreSQL の統合テスト
+7. `npm run build` による本番ビルド確認
+8. `npm run test:security` による使い捨てJSONデータでのHTTP検証
 
 GitHubリポジトリの **Settings → Branches** で、`main`へのマージ条件にActionsのジョブ **Lint, typecheck, and build** を必須チェックとして追加すると、チェックに失敗した変更のマージを防止できます。
 

@@ -3,7 +3,10 @@
  * サーバーの API ルートを fetch し、Google Sheets のデータを操作する。
  */
 
+import type { VisitCountReviewRow } from './visitCountReview'
+import type { VisitHistory } from './visitHistory'
 import type { CustomerFieldErrors } from './customerValidation'
+import type { NewCustomerFieldErrors, NewCustomerInput } from './customerCreation'
 import type {
   RosterEntry,
   Reservation,
@@ -12,6 +15,7 @@ import type {
   QuestionnaireReservationLink,
   QuestionnaireFormData,
   QuestionnaireSummary,
+  QuestionnaireListItem,
   Customer,
 } from '@/types'
 
@@ -61,9 +65,16 @@ export async function fetchReservations({ fresh = false }: FetchListOptions = {}
   return res.json()
 }
 
+export type CreatedReservationResponse = {
+  ok?: boolean
+  id?: string
+  questionnaireToken?: string
+  questionnaireTokenExpiresAt?: string
+}
+
 export async function createReservation(
   data: ReservationInput | NewReservationForm
-): Promise<{ id?: string }> {
+): Promise<CreatedReservationResponse> {
   const res = await fetch('/api/reservations', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -96,6 +107,31 @@ export async function patchReservation(
   if (typeof body.updatedAt !== 'string')
     throw new Error('更新結果を確認できませんでした')
   return body.updatedAt
+}
+
+export async function addReservationShopContactLog(
+  id: string,
+  expectedUpdatedAt: string | undefined,
+  shopContactLog: {
+    decision: 'cancel' | 'reschedule' | 'notice'
+    channel: 'phone' | 'email' | 'ota' | 'sms_line' | 'in_person'
+    result: 'contacted' | 'no_answer' | 'send_failed' | 'pending'
+    nextAction?: string
+  },
+): Promise<{ updatedAt: string; shopContactLogs: string }> {
+  const res = await fetch('/api/reservations', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, expectedUpdatedAt, shopContactLog }),
+  })
+  const body = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    throw new ApiRequestError(body.error || '連絡記録の保存に失敗しました', res.status)
+  }
+  if (typeof body.updatedAt !== 'string' || typeof body.shopContactLogs !== 'string') {
+    throw new Error('更新結果を確認できませんでした')
+  }
+  return { updatedAt: body.updatedAt, shopContactLogs: body.shopContactLogs }
 }
 
 /** OTA予約CSV取込の結果（サーバー src/lib/otaCsvImport.ts と同じ形） */
@@ -152,6 +188,22 @@ export async function fetchQuestionnaires(
   return res.json()
 }
 
+/** 問診票管理画面の一覧（予約情報つき・健康情報は要注意の件数だけ）。id 指定で1件に絞る */
+export async function fetchQuestionnaireListItems(
+  options: FetchListOptions & { id?: string } = {}
+): Promise<QuestionnaireListItem[]> {
+  const params = new URLSearchParams()
+  if (options.id) params.set('id', options.id)
+  if (options.fresh) params.set('fresh', '1')
+  const qs = params.toString()
+  const res = await fetch(qs ? `/api/questionnaires/summary?${qs}` : '/api/questionnaires/summary', { cache: 'no-store' })
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}))
+    throw new ApiRequestError(body?.error || 'Failed to fetch questionnaires', res.status)
+  }
+  return res.json()
+}
+
 export async function fetchQuestionnaireReservationLinks(
   customerId: string,
 ): Promise<QuestionnaireReservationLink[]> {
@@ -179,21 +231,127 @@ export async function submitQuestionnaire(
   if (!res.ok) throw new Error('Failed to submit questionnaire')
 }
 
+export interface ReassignQuestionnaireResult {
+  ok: true
+  questionnaire: QuestionnaireData
+  previousCustomerId: string
+  newCustomerId: string
+  warning: string
+}
+
+export async function reassignQuestionnaireCustomer(
+  questionnaireId: string,
+  target: { customerId: string } | { createCustomer: true }
+): Promise<ReassignQuestionnaireResult> {
+  const res = await fetch('/api/questionnaires/reassign', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ questionnaireId, ...target }),
+  })
+  const body = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    throw new ApiRequestError(body?.error || '顧客の付け替えに失敗しました', res.status)
+  }
+  return body as ReassignQuestionnaireResult
+}
+
+export async function updateQuestionnaireParticipantStatus(
+  id: string,
+  participantStatus: 'active' | 'cancelled' | 'replaced',
+  participantStatusNote?: string,
+): Promise<QuestionnaireData> {
+  const res = await fetch('/api/questionnaires', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      id,
+      participantStatus,
+      ...(participantStatusNote !== undefined ? { participantStatusNote } : {}),
+    }),
+  })
+  const body = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    throw new ApiRequestError(body?.error || '参加者状態の更新に失敗しました', res.status)
+  }
+  return body.questionnaire as QuestionnaireData
+}
+
 // ─── 顧客台帳 ─────────────────────────────────────────────────
 
-export async function fetchCustomers(): Promise<Customer[]> {
-  const res = await fetch('/api/customers')
+export async function fetchCustomers(options: { includeMerged?: boolean } = {}): Promise<Customer[]> {
+  const res = await fetch(options.includeMerged ? '/api/customers?includeMerged=1' : '/api/customers')
   if (!res.ok) throw new Error('Failed to fetch customers')
   return res.json()
 }
 
-export async function createCustomer(data: Customer): Promise<void> {
+export interface MergeCustomersResult {
+  ok: true
+  target: Customer
+  source: Customer
+  movedQuestionnaires: number
+  movedReservations: number
+}
+
+export async function mergeCustomers(
+  targetCustomerId: string,
+  sourceCustomerId: string
+): Promise<MergeCustomersResult> {
+  const res = await fetch('/api/customers/merge', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ targetCustomerId, sourceCustomerId }),
+  })
+  const body = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    throw new ApiRequestError(body?.error || '顧客の統合に失敗しました', res.status)
+  }
+  return body as MergeCustomersResult
+}
+
+/** 手動登録で同一人物の可能性があるとして返された既存顧客 */
+export interface DuplicateCustomerCandidate {
+  id: string
+  lastName: string
+  firstName: string
+  lastNameKana: string
+  firstNameKana: string
+  birthDate: string
+  phone: string
+  email: string
+  /** 一致した項目（例：「電話番号・氏名が一致」） */
+  reasons: string
+}
+
+/** 顧客の手動新規登録の結果。 */
+export type CreateCustomerResult =
+  | { status: 'created'; message: string; customer: Customer }
+  /** サーバーサイドバリデーションで弾かれた（フィールド名 → メッセージ） */
+  | { status: 'invalid'; message: string; fields: NewCustomerFieldErrors }
+  /** 同一人物の可能性がある顧客がいる。別人なら confirmDuplicate で再送する */
+  | { status: 'duplicate'; message: string; candidates: DuplicateCustomerCandidate[] }
+  | { status: 'error'; message: string }
+
+export async function createCustomer(
+  data: NewCustomerInput,
+  options: { confirmDuplicate?: boolean } = {}
+): Promise<CreateCustomerResult> {
   const res = await fetch('/api/customers', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(data),
+    body: JSON.stringify({ ...data, confirmDuplicate: options.confirmDuplicate === true }),
   })
-  if (!res.ok) throw new Error('Failed to create customer')
+  const body = await res.json().catch(() => ({}))
+
+  if (res.status === 201 && typeof body.customer?.id === 'string') {
+    return { status: 'created', message: body.message ?? '', customer: body.customer }
+  }
+  if (body?.error === 'VALIDATION_ERROR') {
+    return { status: 'invalid', message: body.message ?? '', fields: body.fields ?? {} }
+  }
+  if (res.status === 409 && body?.error === 'DUPLICATE_CANDIDATES') {
+    return { status: 'duplicate', message: body.message ?? '', candidates: body.candidates ?? [] }
+  }
+  return { status: 'error', message: body?.message ?? '登録に失敗しました。' }
 }
 
 /** 顧客情報更新の結果。 */
@@ -251,6 +409,49 @@ export async function fetchRoster(): Promise<RosterEntry[]> {
   const r = await fetch('/api/roster')
   if (!r.ok) throw new Error('名簿を取得できません')
   return r.json()
+}
+/** 受付画面の初回／再来店（Issue #96）。権限がなければ forbidden、取得できないときは null */
+export async function fetchVisitHistory(
+  questionnaireId: string,
+): Promise<VisitHistory | { status: 'forbidden' } | null> {
+  const r = await fetch(`/api/questionnaires/visit-history?id=${encodeURIComponent(questionnaireId)}`, {
+    cache: 'no-store',
+  })
+  if (r.status === 403) return { status: 'forbidden' }
+  if (!r.ok) return null
+  return r.json()
+}
+/** 来店回数の見直しリスト（Issue #147） */
+export async function fetchVisitCountReview(): Promise<VisitCountReviewRow[]> {
+  const r = await fetch('/api/customers/visit-review', { cache: 'no-store' })
+  const body = await r.json().catch(() => ({}))
+  if (!r.ok) throw new ApiRequestError(body?.error || '見直しリストを読み込めませんでした。', r.status)
+  return body.rows ?? []
+}
+/** 来店回数の見直しの操作（Issue #147） */
+export type VisitCountReviewAction =
+  | { action: 'align' }
+  | { action: 'keep' }
+  | { action: 'set'; visitCount: string; lastVisit: string }
+export type VisitCountReviewResult =
+  | { status: 'saved' }
+  | { status: 'invalid'; fields: Partial<Record<'visitCount' | 'lastVisit', string>> }
+/** 1人の顧客の来店回数を見直す。入力の誤りは invalid、それ以外の失敗は例外 */
+export async function reviewVisitCount(
+  customerId: string,
+  expectedUpdatedAt: string,
+  expectedRosterVersion: string,
+  operation: VisitCountReviewAction,
+): Promise<VisitCountReviewResult> {
+  const r = await fetch('/api/customers/visit-review', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ customerId, expectedUpdatedAt, expectedRosterVersion, ...operation }),
+  })
+  const body = await r.json().catch(() => ({}))
+  if (r.status === 400 && body?.error === 'VALIDATION_ERROR') return { status: 'invalid', fields: body.fields ?? {} }
+  if (!r.ok) throw new ApiRequestError(body?.message || body?.error || '来店回数を更新できませんでした。', r.status)
+  return { status: 'saved' }
 }
 export async function addRoster(data: {
   questionnaireId: string

@@ -1,5 +1,5 @@
 import { NextRequest } from 'next/server'
-import { requireStaffSession, staffJson } from '@/lib/staffAuth'
+import { requirePermission, staffJson } from '@/lib/staffAuth'
 import { store } from '@/lib/dataStore'
 import { importGoogleFormBookings } from '@/lib/googleFormImport'
 import { getReservationsForList } from '@/lib/listReads'
@@ -24,7 +24,12 @@ import {
   isCancellableReservationStatus,
 } from '@/lib/reservationStatus'
 import { cancellationReasonFromRequest, hasPendingCancellationRequest } from '@/lib/cancellationRequest'
-import { generateQuestionnaireToken, getQuestionnaireExpiry } from '@/lib/questionnaireToken'
+import { appendShopContactLog, ShopContactLogLimitError, validateShopContactLogInput } from '@/lib/shopContactLogs'
+import {
+  generateQuestionnaireToken,
+  getQuestionnaireExpiry,
+  isQuestionnaireUrlValid,
+} from '@/lib/questionnaireToken'
 import { RateLimitedError } from '@/lib/withRetry'
 import { StoreBusyError, withStoreWriteLock } from '@/lib/storeLock'
 import type { ReservationInput, ReservationTimeSlot } from '@/types'
@@ -33,7 +38,7 @@ export const dynamic = 'force-dynamic'
 
 /** GET /api/reservations — 予約一覧取得 */
 export async function GET(req: NextRequest) {
-  const auth = await requireStaffSession(req)
+  const auth = await requirePermission(req, 'reservations.read')
   if (!auth.ok) return auth.response
 
   try {
@@ -58,7 +63,7 @@ export async function GET(req: NextRequest) {
 
 /** POST /api/reservations — staff reservation creation */
 export async function POST(req: NextRequest) {
-  const auth = await requireStaffSession(req)
+  const auth = await requirePermission(req, 'reservations.write')
   if (!auth.ok) return auth.response
 
   try {
@@ -82,7 +87,17 @@ export async function POST(req: NextRequest) {
         ...validation.data,
         status: validation.data.status ?? CONFIRMED_STATUS_ID,
       })
-      return staffJson({ ok: true, id: reservation.id })
+      const questionnaireFields = isQuestionnaireUrlValid(reservation)
+        ? {
+            questionnaireToken: reservation.questionnaireToken,
+            questionnaireTokenExpiresAt: reservation.questionnaireTokenExpiresAt,
+          }
+        : {}
+      return staffJson({
+        ok: true,
+        id: reservation.id,
+        ...questionnaireFields,
+      })
     }
 
     // Issue #5 and older clients may send date/course/phone/notes and an exact HH:MM.
@@ -132,7 +147,17 @@ export async function POST(req: NextRequest) {
     }
     const reservation = normalizeReservationInput(input)
     const saved = await withStoreWriteLock(() => store.addReservation(reservation))
-    return staffJson({ ok: true, id: saved.id })
+    const questionnaireFields = isQuestionnaireUrlValid(saved)
+      ? {
+          questionnaireToken: saved.questionnaireToken,
+          questionnaireTokenExpiresAt: saved.questionnaireTokenExpiresAt,
+        }
+      : {}
+    return staffJson({
+      ok: true,
+      id: saved.id,
+      ...questionnaireFields,
+    })
   } catch (err) {
     if (err instanceof ReservationValidationError) {
       return staffJson({ error: 'VALIDATION_ERROR', message: err.message, fields: err.fields }, { status: 400 })
@@ -150,7 +175,7 @@ export async function POST(req: NextRequest) {
 
 /** PATCH /api/reservations — conflict-checked update with legacy cancellation support */
 export async function PATCH(req: NextRequest) {
-  const auth = await requireStaffSession(req)
+  const auth = await requirePermission(req, 'reservations.write')
   if (!auth.ok) return auth.response
 
   try {
@@ -163,9 +188,10 @@ export async function PATCH(req: NextRequest) {
     const expectedUpdatedAt = typeof values.expectedUpdatedAt === 'string' ? values.expectedUpdatedAt : undefined
     if (!id) return staffJson({ error: '予約IDを指定してください' }, { status: 400 })
     if (!expectedUpdatedAt) return staffJson({ error: '読込時の更新日時が必要です' }, { status: 400 })
-    const allowed = ['status', 'staffId', 'staffNote', 'divePoint', 'diveDate', 'date', 'time', 'timeSlot', 'courseId', 'courseName', 'course', 'guestName', 'guestPhone', 'phone', 'guestEmail', 'guestCount', 'notes', 'cancellationReason', 'cancellationRequestStatus']
+    const allowed = ['status', 'staffId', 'staffNote', 'divePoint', 'diveDate', 'date', 'time', 'timeSlot', 'courseId', 'courseName', 'course', 'guestName', 'guestPhone', 'phone', 'guestEmail', 'guestCount', 'notes', 'cancellationReason', 'cancellationRequestStatus', 'customerId']
     const rawDelta = Object.fromEntries(Object.entries(values).filter(([key]) => allowed.includes(key)))
-    if (Object.keys(rawDelta).length === 0) {
+    const hasShopContactLog = values.shopContactLog !== undefined
+    if (Object.keys(rawDelta).length === 0 && !hasShopContactLog) {
       return staffJson({ error: '更新項目がありません' }, { status: 400 })
     }
     if (Object.entries(rawDelta).some(([key, value]) => key === 'guestCount'
@@ -174,6 +200,38 @@ export async function PATCH(req: NextRequest) {
       return staffJson({ error: '更新値が不正です' }, { status: 400 })
     }
     let delta = normalizeReservationPatch(rawDelta as ReservationInput)
+    if (hasShopContactLog) {
+      const validated = validateShopContactLogInput(values.shopContactLog)
+      if (!validated.ok) {
+        return staffJson({ error: validated.error }, { status: 400 })
+      }
+      const current = (await store.getReservations()).find((reservation) => reservation.id === id)
+      if (!current) return staffJson({ error: '予約が見つかりません' }, { status: 404 })
+      const staffLabel = auth.session.email || 'スタッフ'
+      try {
+        const appended = appendShopContactLog(current.shopContactLogs, validated.data, staffLabel)
+        delta = { ...delta, shopContactLogs: appended.serialized }
+      } catch (err) {
+        if (err instanceof ShopContactLogLimitError) {
+          return staffJson({ error: err.message }, { status: 409 })
+        }
+        throw err
+      }
+    }
+    if (delta.customerId !== undefined) {
+      const targetCustomerId = delta.customerId.trim()
+      if (targetCustomerId) {
+        const customer = (await store.getCustomers()).find((c) => c.id === targetCustomerId)
+        if (!customer) {
+          return staffJson({ error: '指定された顧客が見つかりません' }, { status: 404 })
+        }
+        if (customer.mergedIntoCustomerId) {
+          return staffJson({ error: '統合済みの顧客は代表者に指定できません' }, { status: 409 })
+        }
+      }
+      // スタッフが予約編集で代表者顧客を指定・解除した場合は手動設定として保護し、後の自動判定で上書きしない（Issue #108）
+      delta = { ...delta, customerId: targetCustomerId, customerIdManual: true }
+    }
     if (typeof delta.status === 'string') {
       const knownStatus = STATUSES.some((status) => status.id === delta.status)
         || ['pending', 'confirmed', 'cancelled', 'canceled'].includes(delta.status)
@@ -219,7 +277,11 @@ export async function PATCH(req: NextRequest) {
       }
     }
     const updatedAt = await patchReservation(id, delta, expectedUpdatedAt)
-    return staffJson({ ok: true, updatedAt })
+    return staffJson({
+      ok: true,
+      updatedAt,
+      ...(delta.shopContactLogs !== undefined ? { shopContactLogs: delta.shopContactLogs } : {}),
+    })
   } catch (err) {
     console.error('[PATCH /api/reservations]', err)
     if (err instanceof ReservationConflictError) {

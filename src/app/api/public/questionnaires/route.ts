@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { randomBytes } from 'crypto'
 import { DataStoreError, store, USE_POSTGRES } from '@/lib/dataStore'
-import type { QuestionnaireData, QuestionnaireFormData, Customer } from '@/types'
-import { nextCustomerId } from '@/lib/questionnaireUtils'
+import type { QuestionnaireData, QuestionnaireFormData } from '@/types'
+import { nextUnusedCustomerId } from '@/lib/questionnaireUtils'
 import { findReservationByQuestionnaireToken, getQrError } from '@/lib/questionnaireToken'
 import { isQuestionnaireReservationAllowed } from '@/lib/reservationStatus'
 import {
@@ -15,6 +15,20 @@ import { normalizeQuestionnaireExperience } from '@/lib/questionnaireExperience'
 import { StoreBusyError, withStoreWriteLock } from '@/lib/storeLock'
 import { MSG } from '@/lib/messages'
 import { RateLimitedError } from '@/lib/withRetry'
+import {
+  isReservationRepresentative,
+  isCustomerOfQuestionnaire,
+  matchCustomer,
+  takenCustomerIdNote,
+  profileChangeNote,
+  reviewNote,
+} from '@/lib/customerMatching'
+import {
+  autoLinkedCustomerUpdate,
+  newCustomerFromQuestionnaire,
+} from '@/lib/customerLedger'
+import { nextUpdatedAt } from '@/lib/updateVersion'
+import { MAX_COMPLETED_SUBMISSIONS, SUBMISSION_IDS_HEADER } from '@/lib/questionnaireCompletedSubmission'
 
 export const runtime = 'nodejs'
 
@@ -22,53 +36,24 @@ function stringValue(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
 }
 
-function normalizedPhone(value: string): string {
-  return value.normalize('NFKC').replace(/\D/g, '')
-}
-
 function isValidPhone(value: string): boolean {
   const compact = value.normalize('NFKC').replace(/[\s().\-‐‑‒–—ー−]/g, '')
   return /^\+?\d{4,15}$/.test(compact)
 }
 
-function countedReservationIds(customer: Customer, questionnaires: QuestionnaireData[]): string[] {
-  const reservationByQuestionnaireId = new Map(
-    questionnaires.map((questionnaire) => [questionnaire.id, questionnaire.reservationId] as const)
-  )
-  const parseIds = (value?: string): string[] => {
-    try {
-      const ids: unknown = JSON.parse(value ?? '[]')
-      return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : []
-    } catch {
-      return []
-    }
-  }
-  // 旧版は問診IDを保存していたため、問診行から予約IDへ変換してから重複判定する。
-  const reservationIds = [
-    ...parseIds(customer.countedReservationIds),
-    ...parseIds(customer.countedQuestionnaireIds),
-  ].map((id) => reservationByQuestionnaireId.get(id) ?? id)
-  return reservationIds.filter((id, index) => reservationIds.indexOf(id) === index)
-}
-
-function healthNotes(questionnaire: QuestionnaireData): string {
-  return [
-    questionnaire.heartDisease       && '心臓疾患',
-    questionnaire.highBloodPressure  && '高血圧',
-    questionnaire.respiratoryDisease && '呼吸器疾患',
-    questionnaire.earDisease         && '耳の疾患',
-    questionnaire.epilepsy           && 'てんかん',
-    questionnaire.diabetes           && '糖尿病',
-    questionnaire.pregnant           && '妊娠中',
-    questionnaire.panicDisorder      && 'パニック障害',
-    questionnaire.medication         && `服薬：${questionnaire.medicationName}`,
-    questionnaire.latexAllergy       && 'ラテックスアレルギー',
-  ].filter(Boolean).join('、') || '特記なし'
-}
-
 const LAST_DIVE_OPTIONS = ['1ヶ月以内', '半年以内', '1年以内', '1年以上', '初めて']
+const SUBMISSION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
 export const dynamic = 'force-dynamic'
+
+/** Valid submission IDs from the request header, in the order the device sent them. */
+function submissionIdsFromHeader(req: NextRequest): string[] {
+  return (req.headers.get(SUBMISSION_IDS_HEADER) ?? '')
+    .split(',')
+    .slice(0, MAX_COMPLETED_SUBMISSIONS)
+    .map((value) => value.trim())
+    .filter((value) => SUBMISSION_ID_PATTERN.test(value))
+}
 
 function successPayload(questionnaire: QuestionnaireData) {
   return {
@@ -118,7 +103,14 @@ export async function POST(req: NextRequest) {
   }
 }
 
-/** Newer questionnaire pages use the opaque reservation access token. */
+/**
+ * Newer questionnaire pages use the opaque reservation access token.
+ * The access token is shared within a group, so it only reveals whether every guest
+ * has submitted. The reception QR and name are returned only to the submitter who
+ * presents the submission ID of their own completed questionnaire (Issue #111).
+ * Submission IDs are sent in a header, not the URL, so they stay out of access logs.
+ * A device may send several IDs (newest first); IDs of other reservations never match.
+ */
 export async function GET(req: NextRequest) {
   try {
     const token = req.nextUrl.searchParams.get('accessToken') || ''
@@ -133,20 +125,22 @@ export async function GET(req: NextRequest) {
       )
     }
     const questionnaires = await store.getQuestionnaires()
-    const completedQuestionnaires = completedQuestionnairesForReservation(reservation, questionnaires)
-      .sort((a, b) => b.submittedAt.localeCompare(a.submittedAt))
-    const questionnaire = completedQuestionnaires[0]
     const submitted = hasAllGuestQuestionnaires(reservation, questionnaires)
-    if (submitted && questionnaire && getQrError(questionnaire)) {
+    const completed = completedQuestionnairesForReservation(reservation, questionnaires)
+    const ownQuestionnaire = submissionIdsFromHeader(req)
+      .map((submissionId) => completed.find((questionnaire) => questionnaire.submissionId === submissionId))
+      .find((questionnaire) => questionnaire !== undefined)
+    if (ownQuestionnaire && getQrError(ownQuestionnaire)) {
       return NextResponse.json(
-        { error: '受付QRが使用済みまたは期限切れです' },
+        // 端末が使えなくなった送信IDだけを消せるよう、送られてきた送信IDを返す。
+        { error: '受付QRが使用済みまたは期限切れです', submissionId: ownQuestionnaire.submissionId },
         { status: 410, headers: { 'Cache-Control': 'no-store' } },
       )
     }
     return NextResponse.json(
-      submitted && questionnaire
-        ? { ...successPayload(questionnaire), submitted: true }
-        : { submitted: false },
+      ownQuestionnaire
+        ? { ...successPayload(ownQuestionnaire), submissionId: ownQuestionnaire.submissionId, submitted }
+        : { submitted },
       { headers: { 'Cache-Control': 'no-store' } },
     )
   } catch (err) {
@@ -192,7 +186,7 @@ async function handlePost(req: NextRequest): Promise<NextResponse> {
     }
 
     const questionnaires = await store.getQuestionnaires()
-    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(submissionId)) {
+    if (!SUBMISSION_ID_PATTERN.test(submissionId)) {
       return NextResponse.json({ error: '送信IDが不正です。ページを再読み込みしてください' }, { status: 400 })
     }
     const priorQuestionnaire = questionnaires.find(
@@ -368,118 +362,74 @@ async function handlePost(req: NextRequest): Promise<NextResponse> {
 
     const customers = await store.getCustomers()
     // 送信IDで同じ参加者の再試行だけを識別し、同じ予約の別参加者は別票として保存する。
-    const source = priorQuestionnaire ?? formData
-    const email = (source.email ?? '').trim().toLocaleLowerCase('ja-JP')
-    const phone = normalizedPhone(source.phone)
-    const existingById = priorQuestionnaire?.customerId
-      ? customers.find((customer) => customer.id === priorQuestionnaire.customerId)
-      : undefined
-    const existingByEmail = email
-      ? customers.find((customer) => (customer.email ?? '').trim().toLocaleLowerCase('ja-JP') === email)
-      : undefined
-    const existingByPhone = customers.find((customer) =>
-      !(customer.email ?? '').trim() &&
-      normalizedPhone(customer.phone) === phone &&
-      customer.lastName === source.lastName &&
-      customer.firstName === source.firstName
-    )
-    const emailIdentityConflict = Boolean(!existingById && (existingByEmail || existingByPhone))
-    const existing = existingById ?? (emailIdentityConflict ? undefined : existingByEmail ?? existingByPhone)
-    const customerId = priorQuestionnaire?.customerId ?? (emailIdentityConflict
-      ? undefined
-      : existing?.id ?? nextCustomerId(customers.map((customer) => customer.id)))
-    const submittedAt = priorQuestionnaire?.submittedAt ?? new Date().toISOString()
-    const qData = priorQuestionnaire
-      ? emailIdentityConflict && priorQuestionnaire.staffReviewStatus !== '要対応'
+    // 顧客との照合結果は初回保存時に問診票へ記録し、再試行では記録済みの結果に従う。
+    let qData: QuestionnaireData
+    if (priorQuestionnaire) {
+      // 顧客IDを記録せずに保存済みの問診（本人確認待ち・旧データ）は、再送で新規顧客を作らない。
+      // 作っても問診へ顧客IDを書き戻せず、再送のたびに紐付かない顧客が増えるため、本人確認へ回す。
+      qData = !priorQuestionnaire.customerId && priorQuestionnaire.staffReviewStatus !== '要対応'
         ? await store.updateQuestionnaire(priorQuestionnaire.id, {
             staffReviewStatus: '要対応',
-            staffReviewNotes: '既存顧客情報と一致しました。本人確認後に顧客台帳へ反映してください。',
+            staffReviewNotes: '顧客IDが未設定の問診です。本人確認後に顧客台帳へ反映してください。',
           })
         : priorQuestionnaire
-      : await store.addQuestionnaire({
-          ...formData,
-          reservationId: resolvedReservationId,
-          customerId,
-          submissionId,
-          submittedAt,
-          consentAt: submittedAt,
-          qrToken: randomBytes(16).toString('base64url'),
-          qrExpiresAt: qrExpiryForDiveDate(reservation.diveDate),
-          qrUsed: false,
-          submissionState: 'pending',
-          doctorDivingPermit: '',
-          staffReviewStatus: emailIdentityConflict ? '要対応' : '未確認',
-          staffReviewNotes: emailIdentityConflict
-            ? '既存顧客情報と一致しました。本人確認後に顧客台帳へ反映してください。'
-            : '',
-        })
-
-    // 公開フォームのメール一致だけでは本人確認にならないため、既存顧客への反映は保留する。
-    const today = qData.submittedAt.slice(0, 10)
-
-    if (emailIdentityConflict) {
-      // メール一致だけでは本人確認にならないため、既存顧客の情報を公開フォームから変更しない。
-    } else if (!existing) {
-      const newCustomer: Customer = {
-        id: customerId ?? nextCustomerId(customers.map((customer) => customer.id)),
-        lastName: qData.lastName,
-        firstName: qData.firstName,
-        lastNameKana: qData.lastNameKana,
-        firstNameKana: qData.firstNameKana,
-        phone: qData.phone,
-        email: source.email ?? '',
-        lastVisit: today,
-        visitCount: 1,
-        countedReservationIds: JSON.stringify([resolvedReservationId]),
-        hasCCard: qData.hasCCard,
-        cCardType: qData.cCardType,
-        totalDives: qData.totalDives,
-        healthNotes: healthNotes(qData),
-        guideNotes: '',
-        registeredAt: submittedAt,
-        updatedAt: submittedAt,
-        birthDate: qData.birthDate,
-        gender: qData.gender,
-        postalCode: qData.postalCode,
-        address: qData.address,
-        emergencyName: qData.emergencyName,
-        emergencyRelation: qData.emergencyRelation,
-        emergencyPhone: qData.emergencyPhone,
-        cCardOrg: qData.cCardOrg,
-        lastDivePeriod: qData.lastDivePeriod || qData.lastDiveDate,
-        dmConsent: '',
-      }
-      await store.addCustomer(newCustomer)
     } else {
-      const countedIds = countedReservationIds(existing, questionnaires)
-      const alreadyCounted = countedIds.includes(resolvedReservationId)
-      await store.updateCustomer(existing.id, {
-        lastName: qData.lastName,
-        firstName: qData.firstName,
-        lastNameKana: qData.lastNameKana,
-        firstNameKana: qData.firstNameKana,
-        phone: qData.phone,
-        email: source.email ?? existing.email,
-        birthDate: qData.birthDate,
-        gender: qData.gender,
-        postalCode: qData.postalCode,
-        address: qData.address,
-        emergencyName: qData.emergencyName,
-        emergencyRelation: qData.emergencyRelation,
-        emergencyPhone: qData.emergencyPhone,
-        healthNotes: healthNotes(qData),
-        hasCCard: qData.hasCCard,
-        cCardType: qData.cCardType,
-        cCardOrg: qData.cCardOrg,
-        totalDives: qData.totalDives,
-        lastDivePeriod: qData.lastDivePeriod || qData.lastDiveDate,
-        visitCount: alreadyCounted ? existing.visitCount : existing.visitCount + 1,
-        countedReservationIds: JSON.stringify(
-          alreadyCounted ? countedIds : [...countedIds, resolvedReservationId]
-        ),
-        lastVisit: existing.lastVisit > today ? existing.lastVisit : today,
-        updatedAt: submittedAt,
+      const match = matchCustomer(customers, formData)
+      const customerId = match.kind === 'auto'
+        ? match.customer.id
+        : match.kind === 'new'
+          ? nextUnusedCustomerId(customers, questionnaires)
+          : undefined
+      const needsReview = match.kind === 'review' || (match.kind === 'auto' && match.profileChanges.length > 0)
+      const submittedAt = new Date().toISOString()
+      qData = await store.addQuestionnaire({
+        ...formData,
+        reservationId: resolvedReservationId,
+        customerId,
+        submissionId,
+        submittedAt,
+        consentAt: submittedAt,
+        qrToken: randomBytes(16).toString('base64url'),
+        qrExpiresAt: qrExpiryForDiveDate(reservation.diveDate),
+        qrUsed: false,
+        submissionState: 'pending',
+        doctorDivingPermit: '',
+        // 健康確認と本人確認の状態は別の項目。健康確認は受付で記入するため未確認で保存する。
+        staffCheckStatus: '未確認',
+        staffCheckNote: '',
+        staffReviewStatus: needsReview ? '要対応' : '未確認',
+        staffReviewNotes: match.kind === 'review'
+          ? reviewNote(match)
+          : match.kind === 'auto' && needsReview
+            ? profileChangeNote(match.customer.id, match.profileChanges)
+            : '',
       })
+    }
+
+    // 本人確認待ち（顧客ID空欄）の問診は、スタッフが反映先を決めるまで台帳を変更しない。
+    if (qData.customerId) {
+      const linked = customers.find((customer) => customer.id === qData.customerId)
+      if (!linked) {
+        await store.addCustomer(newCustomerFromQuestionnaire(qData, qData.customerId))
+      } else if (
+        priorQuestionnaire?.submissionState !== 'complete' &&
+        qData.staffReviewStatus !== '確認済' &&
+        !isCustomerOfQuestionnaire(linked, qData)
+      ) {
+        // 途中で失敗した間に、記録した番号が別の人の行になっていた。その台帳は変えない（Issue #115）。
+        qData = await store.updateQuestionnaire(qData.id, {
+          customerId: '',
+          staffReviewStatus: '要対応',
+          staffReviewNotes: takenCustomerIdNote(linked.id),
+        })
+      } else if (priorQuestionnaire?.submissionState !== 'complete') {
+        // 初回の送信と、前回の処理が途中で止まった再送だけ台帳へ反映する。来店回数は受付時に加算する（docs/13）。
+        // 完了済みの再送では台帳を変えない（スタッフが直した値を古い問診で戻さないため）。
+        await store.updateCustomer(linked.id, {
+          ...autoLinkedCustomerUpdate(linked, qData, questionnaires),
+          updatedAt: nextUpdatedAt(linked.updatedAt),
+        })
+      }
     }
 
     // 予約に全参加者の問診票IDを保持し、従来画面向けの単一IDも最新票へ更新する。
@@ -490,6 +440,9 @@ async function handlePost(req: NextRequest): Promise<NextResponse> {
         .filter((value): value is string => Boolean(value))
     )
     await store.updateReservation(resolvedReservationId, {
+      ...(!reservation.customerId && !reservation.customerIdManual && qData.customerId && isReservationRepresentative(reservation, qData)
+        ? { customerId: qData.customerId }
+        : {}),
       questionnaireId: qData.id,
       questionnaireIds: Array.from(questionnaireIds).join('|'),
       questionnaireCompleted: true,

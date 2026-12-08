@@ -65,6 +65,7 @@ export const HEADERS = {
     'createdAt',
     'updatedAt',
     'customerId',
+    'customerIdManual',
     'guestName',
     'guestPhone',
     'guestEmail',
@@ -93,6 +94,7 @@ export const HEADERS = {
     'cancellationRequestedAt',
     'cancellationRequestNote',
     'cancellationRequestResolvedAt',
+    'shopContactLogs',
   ],
   QUESTIONNAIRES: [
     ...LEGACY_QUESTIONNAIRE_HEADERS,
@@ -113,6 +115,9 @@ export const HEADERS = {
     'staffCheckStatus',
     'staffCheckNote',
     'submissionState',
+    'participantStatus',
+    'participantStatusUpdatedAt',
+    'participantStatusNote',
   ],
   CUSTOMERS: [
     'id',
@@ -143,6 +148,11 @@ export const HEADERS = {
     'dmConsent',
     'countedQuestionnaireIds',
     'lastDivePeriod',
+    'mergedIntoCustomerId',
+    'mergedAt',
+    'mergedBy',
+    'visitCountReview',
+    'privacyRequestLogs',
   ],
   ROSTER: [
     'id',
@@ -255,6 +265,7 @@ export function normalizeReservation(v: RecordValue): Reservation {
     createdAt: text(v.createdAt),
     updatedAt: text(v.updatedAt ?? v.createdAt),
     customerId: optional(v.customerId),
+    customerIdManual: bool(v.customerIdManual),
     guestName: text(v.guestName),
     guestPhone: text(v.guestPhone ?? v.phone),
     guestEmail: text(v.guestEmail ?? v.email),
@@ -383,9 +394,12 @@ export function normalizeQuestionnaire(v: RecordValue): QuestionnaireData {
   q.lastDivePeriod = text(v.lastDivePeriod || v.lastDiveExperience)
   q.consentAt = text(v.consentAt || v.consentedAt) || text(v.submittedAt)
   q.doctorClearance = text(v.doctorClearance || v.doctorDivingPermit)
+  // staffReviewStatus / staffReviewNotes は健康確認の旧名でもあるが、現在は本人確認（名寄せ）の状態にも使う。
+  // 健康確認の列そのものがない旧データだけ旧名から読み、空欄なら本人確認の状態を流用しない（docs/12）。
+  const hasField = (key: string) => v[key] !== undefined && v[key] !== null
   q.staffCheckStatus =
-    text(v.staffCheckStatus || v.staffReviewStatus) || '未確認'
-  q.staffCheckNote = text(v.staffCheckNote || v.staffReviewNotes)
+    text(hasField('staffCheckStatus') ? v.staffCheckStatus : v.staffReviewStatus) || '未確認'
+  q.staffCheckNote = text(hasField('staffCheckNote') ? v.staffCheckNote : v.staffReviewNotes)
   if (v.cCardStatus !== undefined) {
     q.hasCCard = v.cCardStatus !== '未取得'
     q.cCardType = text(v.cCardStatus)
@@ -425,6 +439,10 @@ export function normalizeCustomer(v: RecordValue): Customer {
     totalDives: number(v.totalDives),
     hasCCard: bool(v.hasCCard),
     countedQuestionnaireIds: text(v.countedQuestionnaireIds) || '[]',
+    mergedIntoCustomerId: optional(v.mergedIntoCustomerId),
+    mergedAt: optional(v.mergedAt),
+    mergedBy: optional(v.mergedBy),
+    visitCountReview: optional(v.visitCountReview),
   } as unknown as Customer
 }
 export function normalizeRecord(

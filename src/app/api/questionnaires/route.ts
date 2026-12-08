@@ -1,8 +1,9 @@
 import { NextRequest, type NextResponse } from 'next/server'
-import { requireStaffSession, staffJson } from '@/lib/staffAuth'
+import { requirePermission, staffJson } from '@/lib/staffAuth'
+import { hasPermission } from '@/lib/permissions'
 import { createHash } from 'crypto'
 import { DataStoreError, store, USE_POSTGRES } from '@/lib/dataStore'
-import type { Customer, QuestionnaireData, QuestionnaireFormData } from '@/types'
+import type { QuestionnaireData, QuestionnaireFormData, Reservation } from '@/types'
 import { saveSubmission, SubmissionValidationError, validateSubmission } from '@/lib/questionnaireSubmission'
 import { normalizeQuestionnaireExperience } from '@/lib/questionnaireExperience'
 import { StoreBusyError, withStoreWriteLock } from '@/lib/storeLock'
@@ -10,45 +11,19 @@ import { getQrError } from '@/lib/questionnaireToken'
 import { getQuestionnairesForList } from '@/lib/listReads'
 import { RateLimitedError } from '@/lib/withRetry'
 import { MSG } from '@/lib/messages'
+import { newCustomerFromQuestionnaire, staffConfirmedCustomerUpdate } from '@/lib/customerLedger'
+import { isCustomerOfQuestionnaire, isReservationRepresentative, PENDING_NEW_CUSTOMER_NOTE } from '@/lib/customerMatching'
+import { nextUnusedCustomerId } from '@/lib/questionnaireUtils'
+import { nextUpdatedAt } from '@/lib/updateVersion'
+import { recordCheckinVisitInLock } from '@/lib/visitCount'
+import {
+  hasQuestionnaireGuestSlot,
+  isActiveParticipantQuestionnaire,
+} from '@/lib/questionnaireCompletion'
 
 export const runtime = 'nodejs'
 
 export const dynamic = 'force-dynamic'
-
-function parseIdList(value?: string): string[] {
-  try {
-    const ids: unknown = JSON.parse(value ?? '[]')
-    return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : []
-  } catch {
-    return []
-  }
-}
-
-function countedReservations(customer: Customer, questionnaires: QuestionnaireData[]): string[] {
-  const reservationByQuestionnaireId = new Map(
-    questionnaires.map((questionnaire) => [questionnaire.id, questionnaire.reservationId] as const)
-  )
-  const reservationIds = [
-    ...parseIdList(customer.countedReservationIds),
-    ...parseIdList(customer.countedQuestionnaireIds),
-  ].map((id) => reservationByQuestionnaireId.get(id) ?? id)
-  return reservationIds.filter((id, index) => reservationIds.indexOf(id) === index)
-}
-
-function healthNotes(questionnaire: QuestionnaireData): string {
-  return [
-    questionnaire.heartDisease       && '心臓疾患',
-    questionnaire.highBloodPressure  && '高血圧',
-    questionnaire.respiratoryDisease && '呼吸器疾患',
-    questionnaire.earDisease         && '耳の疾患',
-    questionnaire.epilepsy           && 'てんかん',
-    questionnaire.diabetes           && '糖尿病',
-    questionnaire.pregnant           && '妊娠中',
-    questionnaire.panicDisorder      && 'パニック障害',
-    questionnaire.medication         && `服薬：${questionnaire.medicationName}`,
-    questionnaire.latexAllergy       && 'ラテックスアレルギー',
-  ].filter(Boolean).join('、') || '特記なし'
-}
 
 let resolutionQueue: Promise<void> = Promise.resolve()
 
@@ -122,7 +97,7 @@ function toPostgresQuestionnaireForm(body: Record<string, unknown>):
 
 /** GET /api/questionnaires?q=... — 条件を指定して問診票を検索 */
 export async function GET(req: NextRequest) {
-  const auth = await requireStaffSession(req)
+  const auth = await requirePermission(req, 'questionnaires.read')
   if (!auth.ok) return auth.response
 
   try {
@@ -184,7 +159,7 @@ export async function GET(req: NextRequest) {
 
 /** POST /api/questionnaires — 問診票提出 */
 export async function POST(req: NextRequest) {
-  const auth = await requireStaffSession(req)
+  const auth = await requirePermission(req, 'questionnaires.write')
   if (!auth.ok) return auth.response
 
 
@@ -274,7 +249,7 @@ export async function POST(req: NextRequest) {
 
 /** PATCH /api/questionnaires — スタッフが本人確認後に既存顧客へ問診票を反映 */
 export async function PATCH(req: NextRequest) {
-  const auth = await requireStaffSession(req)
+  const auth = await requirePermission(req, 'questionnaires.write')
   if (!auth.ok) return auth.response
 
 
@@ -282,7 +257,17 @@ export async function PATCH(req: NextRequest) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return staffJson({ error: '入力内容を確認してください' }, { status: 400 })
   }
-  if (typeof body.questionnaireId !== 'string' || typeof body.customerId !== 'string') {
+  const isIdentityResolution =
+    typeof body.questionnaireId === 'string' &&
+    (typeof body.customerId === 'string' || body.createCustomer === true)
+  // 本人確認は顧客台帳の上書き・新規登録を伴うため、顧客の編集権限も必要。
+  if (isIdentityResolution && !hasPermission(auth.session, 'customers.write')) {
+    return staffJson(
+      { error: 'この操作を行う権限がありません', requiredPermission: 'customers.write' },
+      { status: 403 },
+    )
+  }
+  if (!isIdentityResolution) {
     if (typeof body.id !== 'string') {
       return staffJson({ error: '問診IDが必要です' }, { status: 400 })
     }
@@ -305,10 +290,58 @@ export async function PATCH(req: NextRequest) {
       }
       delta.staffCheckNote = body.staffCheckNote
     }
+    if (body.participantStatus !== undefined) {
+      if (!['active', 'cancelled', 'replaced'].includes(body.participantStatus)) {
+        return staffJson({ error: '参加者の状態が不正です' }, { status: 400 })
+      }
+      delta.participantStatus = body.participantStatus
+      delta.participantStatusUpdatedAt = new Date().toISOString()
+    }
+    if (body.participantStatusNote !== undefined) {
+      if (typeof body.participantStatusNote !== 'string' || body.participantStatusNote.length > 200) {
+        return staffJson({ error: '参加者状態のメモは200文字以内で入力してください' }, { status: 400 })
+      }
+      delta.participantStatusNote = body.participantStatusNote.trim()
+    }
     try {
-      await store.updateQuestionnaire(body.id, delta)
-      return staffJson({ ok: true })
-    } catch {
+      if (delta.participantStatus !== undefined) {
+        return await withStoreWriteLock(async () => {
+          const existing = await store.getQuestionnaireById(body.id)
+          if (!existing) {
+            return staffJson({ error: '問診票が見つかりません' }, { status: 404 })
+          }
+          if (existing.qrUsed && delta.participantStatus !== 'active') {
+            return staffJson(
+              { error: '受付済みの問診票は交代・一部キャンセルに変更できません' },
+              { status: 409 },
+            )
+          }
+          if (delta.participantStatus === 'active' && !isActiveParticipantQuestionnaire(existing)) {
+            const [reservations, allQuestionnaires] = await Promise.all([
+              store.getReservations(),
+              store.getQuestionnaires(),
+            ])
+            const reservation = reservations.find((r) => r.id === existing.reservationId)
+            if (reservation) {
+              const others = allQuestionnaires.filter((q) => q.id !== existing.id)
+              if (!hasQuestionnaireGuestSlot(reservation, others)) {
+                return staffJson(
+                  { error: 'この予約の参加人数分の問診がすでに揃っているため、有効な参加者に戻せません' },
+                  { status: 409 },
+                )
+              }
+            }
+          }
+          const updated = await store.updateQuestionnaire(body.id, delta)
+          return staffJson({ ok: true, questionnaire: updated })
+        })
+      }
+      const updated = await store.updateQuestionnaire(body.id, delta)
+      return staffJson({ ok: true, questionnaire: updated })
+    } catch (err) {
+      if (err instanceof StoreBusyError) {
+        return staffJson({ error: err.message }, { status: 503 })
+      }
       return staffJson({ error: '保存できませんでした' }, { status: 500 })
     }
   }
@@ -340,16 +373,19 @@ async function resolveExistingCustomer(body: unknown): Promise<NextResponse> {
 
     const values = body as Record<string, unknown>
     const questionnaireId = typeof values.questionnaireId === 'string' ? values.questionnaireId.trim() : ''
+    const createCustomer = values.createCustomer === true
     const customerId = typeof values.customerId === 'string' ? values.customerId.trim() : ''
-    if (!questionnaireId || questionnaireId.length > 64 || !customerId || customerId.length > 64) {
+    if (!questionnaireId || questionnaireId.length > 64 || (!createCustomer && (!customerId || customerId.length > 64))) {
       return staffJson({ error: '問診票IDと顧客IDを指定してください' }, { status: 400 })
     }
 
     if (USE_POSTGRES) {
-      if (!store.resolveQuestionnaireForCustomer) {
+      const result = createCustomer
+        ? await store.registerQuestionnaireAsNewCustomer?.(questionnaireId)
+        : await store.resolveQuestionnaireForCustomer?.(questionnaireId, customerId)
+      if (!result) {
         throw new Error('PostgreSQL datastore does not provide transactional questionnaire resolution')
       }
-      const result = await store.resolveQuestionnaireForCustomer(questionnaireId, customerId)
       if (result.status === 'resolved') {
         return staffJson({ ok: true, questionnaire: result.questionnaire })
       }
@@ -360,7 +396,7 @@ async function resolveExistingCustomer(body: unknown): Promise<NextResponse> {
         return staffJson({ error: '顧客が見つかりません' }, { status: 404 })
       }
       if (result.status === 'customer_conflict') {
-        return staffJson({ error: 'この問診票は別の顧客IDに紐付け済みです' }, { status: 409 })
+        return staffJson({ error: alreadyLinkedMessage(result.customerId) }, { status: 409 })
       }
       return staffJson({ error: '本人確認が必要な問診票ではありません' }, { status: 409 })
     }
@@ -370,68 +406,133 @@ async function resolveExistingCustomer(body: unknown): Promise<NextResponse> {
     if (!questionnaire) {
       return staffJson({ error: '問診票が見つかりません' }, { status: 404 })
     }
+    if (createCustomer) return registerAsNewCustomer(questionnaire, questionnaires)
 
     if (questionnaire.customerId === customerId && questionnaire.staffReviewStatus !== '要対応') {
+      // 反映済みの再操作。前回、最後の来店加算だけ失敗していた場合もここで1回だけ加算して収束させる。
+      await recordCheckinVisitInLock(store, questionnaire.id, { questionnaires })
       return staffJson({ ok: true, questionnaire })
     }
     if (questionnaire.staffReviewStatus !== '要対応') {
-      return staffJson({ error: '本人確認が必要な問診票ではありません' }, { status: 409 })
+      // ここで顧客IDがあれば、指定とは別の顧客。PostgreSQL と同じく紐付け先を示す。
+      return staffJson({
+        error: questionnaire.customerId
+          ? alreadyLinkedMessage(questionnaire.customerId)
+          : '本人確認が必要な問診票ではありません',
+      }, { status: 409 })
     }
-    if (questionnaire.customerId && questionnaire.customerId !== customerId) {
-      return staffJson({ error: 'この問診票は別の顧客IDに紐付け済みです' }, { status: 409 })
+    const customers = await store.getCustomers()
+    // 新規顧客の登録が途中で止まった問診（仮の顧客IDだけ記録済みで、この人の顧客がまだない）は、
+    // 既存顧客への反映に切り替えられる。この人の顧客ができていれば別顧客への付け替えは拒否する。
+    const abandonedNewCustomer = Boolean(
+      questionnaire.customerId &&
+      isPendingNewCustomer(questionnaire) &&
+      !customers.some((item) => item.id === questionnaire.customerId && isCustomerOfQuestionnaire(item, questionnaire)),
+    )
+    if (questionnaire.customerId && questionnaire.customerId !== customerId && !abandonedNewCustomer) {
+      return staffJson({ error: alreadyLinkedMessage(questionnaire.customerId) }, { status: 409 })
     }
 
-    const customers = await store.getCustomers()
     const customer = customers.find((item) => item.id === customerId)
     if (!customer) {
       return staffJson({ error: '顧客が見つかりません' }, { status: 404 })
     }
+    if (customer.mergedIntoCustomerId) {
+      return staffJson({ error: `この顧客は ${customer.mergedIntoCustomerId} に統合済みです。統合先の顧客を選択してください。` }, { status: 409 })
+    }
 
-    // 先に問診票へ顧客IDを記録する。後続の顧客更新が失敗して再試行されても
-    // 別顧客へ誤って紐付けず、来店回数の処理済み予約IDで二重加算を防ぐ。
-    if (!questionnaire.customerId) {
+    // 先に問診票へ顧客IDを記録する。後続の顧客更新が失敗して再試行されても、別顧客へ誤って紐付けない。
+    // 来店回数はここでは加算せず、最後に受付（名簿追加）済みかを見て1回だけ加算する（docs/13）。
+    if (questionnaire.customerId !== customerId) {
       await store.updateQuestionnaire(questionnaire.id, { customerId })
     }
 
-    const countedIds = countedReservations(customer, questionnaires)
-    const alreadyCounted = countedIds.includes(questionnaire.reservationId)
-    const visitDate = questionnaire.submittedAt.slice(0, 10)
+    // スタッフが本人確認した反映なので、プロフィールも問診の値で更新する（docs/12）。
     await store.updateCustomer(customer.id, {
-      lastName: questionnaire.lastName,
-      firstName: questionnaire.firstName,
-      lastNameKana: questionnaire.lastNameKana,
-      firstNameKana: questionnaire.firstNameKana,
-      birthDate: questionnaire.birthDate,
-      gender: questionnaire.gender,
-      postalCode: questionnaire.postalCode,
-      address: questionnaire.address,
-      phone: questionnaire.phone,
-      email: questionnaire.email ?? customer.email,
-      emergencyName: questionnaire.emergencyName,
-      emergencyRelation: questionnaire.emergencyRelation,
-      emergencyPhone: questionnaire.emergencyPhone,
-      healthNotes: healthNotes(questionnaire),
-      hasCCard: questionnaire.hasCCard,
-      cCardType: questionnaire.cCardType,
-      cCardOrg: questionnaire.cCardOrg,
-      totalDives: questionnaire.totalDives,
-      lastDivePeriod: questionnaire.lastDiveDate,
-      visitCount: alreadyCounted ? customer.visitCount : customer.visitCount + 1,
-      countedReservationIds: alreadyCounted
-        ? JSON.stringify(countedIds)
-        : JSON.stringify([...countedIds, questionnaire.reservationId]),
-      lastVisit: customer.lastVisit > visitDate ? customer.lastVisit : visitDate,
+      ...staffConfirmedCustomerUpdate(customer, questionnaire, questionnaires),
       updatedAt: new Date().toISOString(),
     })
+    await linkRepresentative(questionnaire, customerId)
 
     const resolved = await store.updateQuestionnaire(questionnaire.id, {
       customerId,
       staffReviewStatus: '確認済',
       staffReviewNotes: `本人確認済み。顧客ID ${customerId} へ反映しました。`,
     })
+    // 来店回数は本人確認では加算しない。先に名簿へ追加（受付）済みなら、ここで1回だけ加算する（docs/13）。
+    await recordCheckinVisitInLock(store, questionnaire.id)
     return staffJson({ ok: true, questionnaire: resolved })
   } catch (err) {
     console.error('[PATCH /api/questionnaires]', err)
     return staffJson({ error: 'Failed to resolve questionnaire' }, { status: 500 })
   }
+}
+
+/**
+ * 本人確認の結果「既存顧客とは別人」と判断した問診を新規顧客として登録する（JSON / Sheets）。
+ * 採番した顧客IDを先に問診票へ記録し、途中で失敗して再試行しても同じIDで登録を再開する。
+ */
+async function registerAsNewCustomer(
+  questionnaire: QuestionnaireData,
+  questionnaires: QuestionnaireData[],
+): Promise<NextResponse> {
+  if (questionnaire.staffReviewStatus !== '要対応') {
+    // 新規登録まで済んだ問診の再操作。前回、最後の来店加算だけ失敗していた場合もここで収束させる。
+    if (questionnaire.customerId && questionnaire.staffReviewNotes === newCustomerRegisteredNote(questionnaire.customerId)) {
+      await recordCheckinVisitInLock(store, questionnaire.id)
+      return staffJson({ ok: true, questionnaire })
+    }
+    return staffJson({ error: '本人確認が必要な問診票ではありません' }, { status: 409 })
+  }
+  const customers = await store.getCustomers()
+  let customerId = questionnaire.customerId
+  if (customerId && !isPendingNewCustomer(questionnaire)) {
+    return staffJson({ error: alreadyLinkedMessage(customerId) }, { status: 409 })
+  }
+  // 記録済みの仮IDが別の人の行になっていたら、番号を取り直す（Issue #115）。
+  const taken = customers.find((customer) => customer.id === customerId)
+  if (!customerId || (taken && !isCustomerOfQuestionnaire(taken, questionnaire))) {
+    // 公開問診・PostgreSQLの新規登録と同じ連番で採番する
+    customerId = nextUnusedCustomerId(customers, questionnaires)
+    await store.updateQuestionnaire(questionnaire.id, {
+      customerId,
+      staffReviewNotes: `${PENDING_NEW_CUSTOMER_NOTE}（${customerId}）。完了していない場合はもう一度「新規顧客として登録」を押してください。`,
+    })
+  }
+  if (!customers.some((customer) => customer.id === customerId)) {
+    await store.addCustomer(newCustomerFromQuestionnaire({ ...questionnaire, customerId }, customerId))
+  }
+  await linkRepresentative(questionnaire, customerId)
+  const resolved = await store.updateQuestionnaire(questionnaire.id, {
+    customerId,
+    staffReviewStatus: '確認済',
+    staffReviewNotes: newCustomerRegisteredNote(customerId),
+  })
+  // 新規登録では来店回数を加算しない。先に名簿へ追加（受付）済みなら、ここで1回だけ加算する（docs/13）。
+  await recordCheckinVisitInLock(store, questionnaire.id)
+  return staffJson({ ok: true, questionnaire: resolved })
+}
+
+function newCustomerRegisteredNote(customerId: string): string {
+  return `本人確認の結果、新規顧客 ${customerId} として登録しました。`
+}
+
+/** 代表者本人の問診が顧客に紐付いたら、予約の顧客IDを代表者の顧客にする（未設定のときだけ） */
+async function linkRepresentative(questionnaire: QuestionnaireData, customerId: string): Promise<void> {
+  const reservation: Reservation | undefined = (await store.getReservations()).find(
+    (item) => item.id === questionnaire.reservationId,
+  )
+  if (!reservation || reservation.customerId || reservation.customerIdManual || !isReservationRepresentative(reservation, questionnaire)) return
+  await store.updateReservation(reservation.id, {
+    customerId,
+    updatedAt: nextUpdatedAt(reservation.updatedAt),
+  })
+}
+
+function isPendingNewCustomer(questionnaire: QuestionnaireData): boolean {
+  return Boolean(questionnaire.staffReviewNotes?.startsWith(PENDING_NEW_CUSTOMER_NOTE))
+}
+
+function alreadyLinkedMessage(customerId: string): string {
+  return `この問診票は顧客 ${customerId} に紐付け済みです。内容が違う場合は顧客詳細で修正してください。`
 }
