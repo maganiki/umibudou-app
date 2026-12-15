@@ -65,6 +65,21 @@ export async function fetchReservations({ fresh = false }: FetchListOptions = {}
   return res.json()
 }
 
+export type AssignableStaffOption = {
+  id: string
+  displayName: string
+}
+
+export async function fetchAssignableStaff(): Promise<AssignableStaffOption[]> {
+  const res = await fetch('/api/reservations/staff')
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}))
+    throw new ApiRequestError(body?.error || '担当スタッフ一覧を取得できませんでした', res.status)
+  }
+  const body = await res.json().catch(() => ({}))
+  return Array.isArray(body?.staff) ? body.staff : []
+}
+
 export type CreatedReservationResponse = {
   ok?: boolean
   id?: string
@@ -170,16 +185,19 @@ export async function importOtaCsv(csv: string, dryRun: boolean): Promise<OtaCsv
 
 // ─── 問診票 ───────────────────────────────────────────────────
 
-export function fetchQuestionnaires(options?: FetchListOptions): Promise<QuestionnaireData[]>
+export function fetchQuestionnaires(options?: FetchListOptions & { today?: boolean }): Promise<QuestionnaireData[]>
 export function fetchQuestionnaires(
   query: string
 ): Promise<QuestionnaireSummary[]>
 export async function fetchQuestionnaires(
-  queryOrOptions: string | FetchListOptions = ''
+  queryOrOptions: string | (FetchListOptions & { today?: boolean }) = ''
 ): Promise<QuestionnaireData[] | QuestionnaireSummary[]> {
   const query = typeof queryOrOptions === 'string' ? queryOrOptions : ''
   const fresh = typeof queryOrOptions === 'object' && queryOrOptions.fresh
-  const res = await fetch(`/api/questionnaires?q=${encodeURIComponent(query)}${fresh ? '&fresh=1' : ''}`)
+  const today = typeof queryOrOptions === 'object' && queryOrOptions.today
+  const res = await fetch(
+    `/api/questionnaires?q=${encodeURIComponent(query)}${fresh ? '&fresh=1' : ''}${today ? '&today=1' : ''}`,
+  )
   if (res.status === 410) throw new Error('QR_EXPIRED')
   if (!res.ok) {
     const body = await res.json().catch(() => ({}))
@@ -259,6 +277,7 @@ export async function updateQuestionnaireParticipantStatus(
   id: string,
   participantStatus: 'active' | 'cancelled' | 'replaced',
   participantStatusNote?: string,
+  requirePendingSubmission = false,
 ): Promise<QuestionnaireData> {
   const res = await fetch('/api/questionnaires', {
     method: 'PATCH',
@@ -266,6 +285,7 @@ export async function updateQuestionnaireParticipantStatus(
     body: JSON.stringify({
       id,
       participantStatus,
+      ...(requirePendingSubmission && { requirePendingSubmission: true }),
       ...(participantStatusNote !== undefined ? { participantStatusNote } : {}),
     }),
   })
@@ -405,10 +425,25 @@ export async function patchCustomer(
   return { status: 'error', message: body?.message ?? '保存に失敗しました。' }
 }
 
-export async function fetchRoster(): Promise<RosterEntry[]> {
-  const r = await fetch('/api/roster')
+export async function fetchRoster(options?: { includeDiveLevel?: boolean }): Promise<RosterEntry[]> {
+  const url = options?.includeDiveLevel ? '/api/roster?includeDiveLevel=1' : '/api/roster'
+  const r = await fetch(url)
   if (!r.ok) throw new Error('名簿を取得できません')
   return r.json()
+}
+
+export async function cancelRosterVisit(
+  id: string,
+  reason = '',
+): Promise<{ ok: true; status: 'cancelled' | 'already_cancelled'; visitReverted: boolean; entry: RosterEntry }> {
+  const r = await fetch('/api/roster', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, action: 'cancel_visit', reason }),
+  })
+  const body = await r.json().catch(() => ({}))
+  if (!r.ok) throw new ApiRequestError(body.error || '来店取り消しに失敗しました', r.status)
+  return body
 }
 /** 受付画面の初回／再来店（Issue #96）。権限がなければ forbidden、取得できないときは null */
 export async function fetchVisitHistory(
@@ -457,6 +492,7 @@ export async function addRoster(data: {
   questionnaireId: string
   qrToken?: string
   method: RosterEntry['checkInMethod']
+  source?: 'handoff'
 }) {
   const r = await fetch('/api/roster', {
     method: 'POST',

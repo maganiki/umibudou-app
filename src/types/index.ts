@@ -192,10 +192,18 @@ export interface QuestionnaireData {
   participantStatusUpdatedAt?: string
   /** 交代・一部キャンセル時のスタッフメモ */
   participantStatusNote?: string
+  /** 参加者交代で確保した1回限りの専用提出資格トークン（Issue #160） */
+  replacementToken?: string
+  /** 専用提出資格トークンの有効期限（ISO 8601） */
+  replacementTokenExpiresAt?: string
+  /** 専用提出資格を消費して保存された交代者の問診ID（設定済みなら再利用不可） */
+  replacementUsedByQuestionnaireId?: string
   /** 問診・同意・本人確認が揃わず受付を保留している理由（空欄なら保留なし・Issue #125） */
   checkinHoldReason?: string
   /** 受付を保留にした日時（ISO 8601） */
   checkinHeldAt?: string
+  /** 未成年参加者の保護者同意確認状態（Issue #175） */
+  guardianConsentStatus?: '' | '未確認' | '同伴確認済' | '事前同意書受領済'
 }
 
 /** 検索候補に表示し、健康情報を含めない一覧用データ */
@@ -210,13 +218,21 @@ export type QuestionnaireSummary = Pick<
  * 健康情報は要注意の件数だけを持ち、申告の中身・住所・緊急連絡先は含めない。
  */
 export type QuestionnaireListItem = QuestionnaireSummary &
-  Pick<QuestionnaireData, 'customerId' | 'staffReviewStatus' | 'staffCheckStatus' | 'doctorClearance' | 'qrUsed'> & {
+  Pick<
+    QuestionnaireData,
+    'customerId' | 'staffReviewStatus' | 'staffCheckStatus' | 'doctorClearance' | 'qrUsed' | 'guardianConsentStatus'
+  > & {
+    pendingSubmission?: 'needsRecovery' | 'recoveryIssued' | 'inactive'
     healthAlertCount: number
     /** 予約が見つからない場合は空文字 */
     diveDate: string
     courseName: string
     reservationStatus: string
     cancellationRequestPending: boolean
+    /** ダイブ日時点（未設定時は本日）で18歳未満か（Issue #175） */
+    isMinor?: boolean
+    /** ダイブ日時点の年齢（算出不可時は null） */
+    ageAtDive?: number | null
   }
 
 /** 顧客別ダイブ履歴の構築に必要な問診票の関連情報。 */
@@ -243,11 +259,15 @@ export type QuestionnaireFormData = Omit<
   | 'doctorClearance'
   | 'staffCheckStatus'
   | 'staffCheckNote'
+  | 'guardianConsentStatus'
   | 'qrIssuedAt'
   | 'submissionState'
   | 'participantStatus'
   | 'participantStatusUpdatedAt'
   | 'participantStatusNote'
+  | 'replacementToken'
+  | 'replacementTokenExpiresAt'
+  | 'replacementUsedByQuestionnaireId'
   | 'checkinHoldReason'
   | 'checkinHeldAt'
 >
@@ -329,4 +349,16 @@ export interface RosterEntry {
   staffName: string
   checkedInAt: string
   checkInMethod: 'QR読取' | '手動照合' | '手動復旧'
+  /** 受付後に海況等で中止になり来店回数から除外した記録か（Issue #177） */
+  visitCancelled?: boolean
+  /** 海況中止・来店取消を記録した日時（ISO 8601） */
+  visitCancelledAt?: string
+  /** 中止・来店取消の理由メモ */
+  visitCancelReason?: string
+  /** GET /api/roster で表示用に結合するダイブレベル情報（永続化列ではない・Issue #176） */
+  hasCCard?: boolean
+  cCardType?: string
+  cCardOrg?: string
+  totalDives?: number | null
+  lastDivePeriod?: string
 }

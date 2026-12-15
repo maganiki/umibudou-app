@@ -14,19 +14,24 @@ import PermissionGuard from '@/components/PermissionGuard'
 import CheckinInbox from '@/components/CheckinInbox'
 import MobileCheckinSetup from '@/components/MobileCheckinSetup'
 import QuestionnaireHealthAlerts from '@/components/QuestionnaireHealthAlerts'
+import { formatCCardSummary, formatLastDiveSummary, formatTotalDives } from '@/lib/diveLevel'
+import { calculateAgeAtDive, isGuardianConsentConfirmed } from '@/lib/questionnaireValidation'
 import CancellationRequestAlert from '@/components/CancellationRequestAlert'
 import { staffLoginUrl } from '@/lib/staffLoginDestination'
 import { useAuth, usePermission } from '@/lib/authContext'
-import { addRoster, fetchQuestionnaireById, fetchQuestionnaires, fetchReservations, fetchVisitHistory } from '@/lib/api'
+import { addRoster, ApiRequestError, fetchQuestionnaireById, fetchQuestionnaires, fetchReservations, fetchRoster, fetchVisitHistory } from '@/lib/api'
 import type { VisitHistory } from '@/lib/visitHistory'
+import { buildPendingHealthChecks } from '@/lib/pendingHealthChecks'
 
 type VisitHistoryView = VisitHistory | { status: 'forbidden' }
-import type { QuestionnaireData, Reservation } from '@/types'
+import type { QuestionnaireData, Reservation, RosterEntry } from '@/types'
 import { matchesQuestionnaire } from '@/lib/questionnaireUtils'
 import { getQuestionnaireScanError } from '@/lib/questionnaireToken'
 import { isAutoLinkedProfileReview } from '@/lib/customerMatching'
 import { hasConfirmedCustomer } from '@/lib/visitCount'
 import { createQrDetector } from '@/lib/qrDetector'
+import { buildScanFallbackGuidance, type ScanFallbackKind } from '@/lib/scanFallbackGuidance'
+import { useCheckinInbox } from '@/lib/useCheckinInbox'
 
 type DetectorWindow = Window & {
   BarcodeDetector?: Parameters<typeof createQrDetector>[0]
@@ -35,10 +40,13 @@ type DetectorWindow = Window & {
 function ScanContent() {
   const user = useAuth()
   const canWriteRoster = usePermission('roster.write')
+  const canReadRoster = usePermission('roster.read')
   const canReadQuestionnaires = usePermission('questionnaires.read')
+  const canReadReservations = usePermission('reservations.read')
   const router = useRouter()
   const searchParams = useSearchParams()
   const videoRef = useRef<HTMLVideoElement>(null)
+  const searchInputRef = useRef<HTMLInputElement>(null)
   const streamRef = useRef<MediaStream | null>(null)
   const initialLookupRef = useRef('')
   const lookupSequenceRef = useRef(0)
@@ -47,44 +55,74 @@ function ScanContent() {
   )
   const [questionnaires, setQuestionnaires] = useState<QuestionnaireData[]>([])
   const [reservations, setReservations] = useState<Reservation[]>([])
+  const [roster, setRoster] = useState<RosterEntry[] | null>(null)
+  const [loadFailed, setLoadFailed] = useState(false)
+  const [pendingHealthFilter, setPendingHealthFilter] = useState<'all' | 'checkedIn' | 'notCheckedIn'>('all')
   const [result, setResult] = useState<QuestionnaireData | null>(null)
   const [candidates, setCandidates] = useState<QuestionnaireData[]>([])
   const [error, setError] = useState('')
+  const [fallbackKind, setFallbackKind] = useState<ScanFallbackKind>('none')
   const [cameraError, setCameraError] = useState('')
   const [loading, setLoading] = useState(true)
   const [cameraOn, setCameraOn] = useState(false)
   const [added, setAdded] = useState(false)
   const [adding, setAdding] = useState(false)
   const [inboxRevision, setInboxRevision] = useState(0)
+  const inbox = useCheckinInbox(canReadQuestionnaires, { refreshKey: inboxRevision })
+  const checkinCount = inbox.error ? null : inbox.items?.length ?? null
   /** 表示中の問診の初回／再来店（Issue #96）。読込中・取得できないときは null */
   const [visitHistory, setVisitHistory] = useState<VisitHistoryView | null>(null)
   const [checkInMethod, setCheckInMethod] = useState<'QR読取' | '手動照合'>(
     '手動照合'
   )
+  const [legacyHandoffId, setLegacyHandoffId] = useState('')
 
   const load = useCallback(async () => {
     setLoading(true)
+    if (!canReadQuestionnaires) {
+      setQuestionnaires([])
+      setReservations([])
+      setLoadFailed(false)
+      setFallbackKind('none')
+      setError('問診票の閲覧権限がないため、当日の一覧検索は利用できません。')
+      setLoading(false)
+      return
+    }
     try {
-      // QR照合の事前ロードは5分間隔なので、送信直後の問診も漏れないよう最新を読む
-      const [qs, rs] = await Promise.all([
-        fetchQuestionnaires({ fresh: true }),
-        fetchReservations({ fresh: true }),
+      // QR照合の事前ロードは5分間隔なので、送信直後の問診も漏れないよう最新を読む。
+      // 予約閲覧権限がない役職はサーバー側で当日分のみ絞り込む（?today=1）ことで予約一覧を返さず当日分だけに限定する。
+      const [qs, rs, rosterList] = await Promise.all([
+        fetchQuestionnaires({ fresh: true, today: !canReadReservations }),
+        canReadReservations ? fetchReservations({ fresh: true }) : Promise.resolve([] as Reservation[]),
+        canReadRoster && canReadQuestionnaires
+          ? fetchRoster().catch(() => undefined)
+          : Promise.resolve(null),
       ])
       const today = new Date().toLocaleDateString('sv-SE', {
         timeZone: 'Asia/Tokyo',
       })
-      const ids = new Set(
-        rs.filter((r) => r.diveDate === today).map((r) => r.id)
-      )
-      setQuestionnaires(qs.filter((q) => ids.has(q.reservationId)))
-      setReservations(rs)
+      if (canReadReservations) {
+        const ids = new Set(
+          rs.filter((r) => r.diveDate === today).map((r) => r.id)
+        )
+        setQuestionnaires(qs.filter((q) => ids.has(q.reservationId)))
+        setReservations(rs)
+      } else {
+        setQuestionnaires(qs)
+        setReservations([])
+      }
+      if (rosterList !== undefined) setRoster(rosterList)
+      setLoadFailed(false)
       setError('')
+      setFallbackKind('none')
     } catch {
+      setLoadFailed(true)
       setError('問診データを読み込めませんでした。通信状態を確認してください。')
+      setFallbackKind('load_failed')
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [canReadReservations, canReadRoster, canReadQuestionnaires])
   useEffect(() => {
     if (user === undefined) return
     if (!user) {
@@ -103,8 +141,10 @@ function ScanContent() {
       setQuery(q)
       setCandidates([])
       setResult(null)
+      setLegacyHandoffId('')
       setAdded(false)
       setError('')
+      setFallbackKind('none')
       if (!q) return
       setCheckInMethod(method)
       let found = questionnaires.find((item) => item.qrToken === q)
@@ -121,6 +161,11 @@ function ScanContent() {
           if (lookupSequence !== lookupSequenceRef.current) return
           if (!response.ok || !data.questionnaire || !data.reservation) {
             setError(data.error ?? '受付情報を確認できませんでした。時間をおいて再度お試しください。')
+            if (response.status === 404) {
+              setFallbackKind('not_found')
+            } else if (!response.ok ? response.status >= 500 : true) {
+              setFallbackKind('load_failed')
+            }
             return
           }
           found = data.questionnaire
@@ -135,6 +180,7 @@ function ScanContent() {
         } catch {
           if (lookupSequence === lookupSequenceRef.current) {
             setError('受付情報を確認できませんでした。通信状態を確認してください。')
+            setFallbackKind('load_failed')
           }
           return
         }
@@ -144,6 +190,7 @@ function ScanContent() {
       const lookupError = getQuestionnaireScanError(found, q, method)
       if (!found) {
         setError(lookupError ?? 'MSG-11：該当する問診情報が見つかりません。')
+        setFallbackKind('not_found')
         return
       }
       if (lookupError) {
@@ -237,10 +284,16 @@ function ScanContent() {
 
   function manualSearch(e: React.FormEvent) {
     e.preventDefault()
+    if (loadFailed) {
+      setFallbackKind('load_failed')
+      setError('問診データを読み込めていないため検索できません。再試行（更新）してください。')
+      return
+    }
     lookupSequenceRef.current++
     const term = query.trim()
     if (!term) {
       setError('氏名または電話番号を入力してください。')
+      setFallbackKind('none')
       setCandidates([])
       setResult(null)
       return
@@ -259,12 +312,15 @@ function ScanContent() {
     const found = questionnaires.filter((q) => matchesQuestionnaire(q, term))
     if (found.length === 0) {
       setError('MSG-11：該当する問診情報が見つかりません。')
+      setFallbackKind('not_found')
       setCandidates([])
       setResult(null)
-    } else if (found.length === 1)
+    } else if (found.length === 1) {
+      setFallbackKind('none')
       lookup(found[0].qrToken || found[0].id, '手動照合')
-    else {
+    } else {
       setCheckInMethod('手動照合')
+      setFallbackKind('none')
       setError('候補から問診情報を選択してください。')
       setCandidates(found)
       setResult(null)
@@ -274,17 +330,26 @@ function ScanContent() {
     if (!result || !canWriteRoster || adding || added) return
     setAdding(true)
     try {
-      await addRoster({
+      const addedResult = (await addRoster({
         questionnaireId: result.id,
         method: checkInMethod,
         qrToken: checkInMethod === 'QR読取' ? result.qrToken : undefined,
-      })
+        source: checkInMethod === '手動照合' && legacyHandoffId === result.id ? 'handoff' : undefined,
+      })) as { entry?: RosterEntry } | undefined
       setAdded(true)
       setResult({ ...result, qrUsed: true })
       setInboxRevision(value => value + 1)
       setQuestionnaires((current) => current.map((item) =>
         item.id === result.id ? { ...item, qrUsed: true } : item,
       ))
+      if (canReadRoster && canReadQuestionnaires && addedResult?.entry) {
+        const savedEntry = addedResult.entry
+        setRoster((current) =>
+          current
+            ? [...current.filter((item) => item.questionnaireId !== result.id), savedEntry]
+            : current,
+        )
+      }
     } catch (error) {
       setError(error instanceof Error ? error.message : '名簿への追加に失敗しました。時間をおいて再度お試しください。')
     } finally {
@@ -296,26 +361,56 @@ function ScanContent() {
     const sequence = ++lookupSequenceRef.current
     stopCamera()
     setError('')
+    setFallbackKind('none')
     setResult(null)
+    setLegacyHandoffId('')
     setCandidates([])
     setAdded(false)
     try {
       // 新しく提出された問診も取得し、mainの既存QR照合で予約状態を再確認する。
       const current = await fetchQuestionnaireById(id)
       if (sequence !== lookupSequenceRef.current) return
-      if (!current.qrToken) throw new Error('受付QRが見つかりませんでした。')
+      // 旧処理でQRのみ使用済みになった受付待ちは、名簿への手動照合で完了できる。
+      if (current.qrUsed) {
+        setCheckInMethod('手動照合')
+        setLegacyHandoffId(current.id)
+        setResult(current)
+        return
+      }
+      if (!current.qrToken) {
+        setError('受付QRが見つかりませんでした。')
+        return
+      }
       await lookup(current.qrToken, 'QR読取')
     } catch (cause) {
       if (sequence !== lookupSequenceRef.current) return
       setError(cause instanceof Error ? cause.message : '問診情報を取得できませんでした。')
+      setFallbackKind(cause instanceof ApiRequestError && cause.status === 404 ? 'not_found' : 'load_failed')
     }
   }
 
   const reservation =
     result && reservations.find((r) => r.id === result.reservationId)
+  const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Tokyo' })
+  const fallbackGuidance = buildScanFallbackGuidance({
+    kind: fallbackKind,
+    canReadReservations,
+    today,
+  })
+  const pendingHealthChecks = canReadQuestionnaires
+    ? buildPendingHealthChecks({ reservations, questionnaires, roster, targetDate: today })
+    : []
+  const filteredPendingHealth = pendingHealthChecks.filter((item) =>
+    pendingHealthFilter === 'all'
+      ? true
+      : pendingHealthFilter === 'checkedIn'
+        ? item.checkedIn
+        : !item.checkedIn,
+  )
+  const checkedInPendingCount = pendingHealthChecks.filter((item) => item.checkedIn).length
   if (user === undefined || loading) {
     return (
-      <AppShell title="QR受付">
+      <AppShell title="QR受付" checkinCount={checkinCount}>
         <div role="status" className="grid gap-5 lg:grid-cols-2">
           <span className="sr-only">読み込み中…</span>
           <Skeleton className="h-52" />
@@ -328,6 +423,7 @@ function ScanContent() {
   return (
     <AppShell
       title="QR受付"
+      checkinCount={checkinCount}
       actions={(
         <Button type="button" variant="outline" size="sm" onClick={load} disabled={adding}>
           <RefreshCw className="size-4" aria-hidden="true" />
@@ -342,7 +438,12 @@ function ScanContent() {
       )}
       <div className="grid items-start gap-5 lg:grid-cols-2">
         <div className="min-w-0 space-y-4">
-          <CheckinInbox onSelect={selectIncoming} disabled={adding} refreshKey={inboxRevision} />
+          <CheckinInbox
+            onSelect={selectIncoming}
+            disabled={adding}
+            {...inbox}
+            error={canReadQuestionnaires ? inbox.error : '受付待ちの閲覧権限がありません。'}
+          />
           <MobileCheckinSetup />
           <Card className="overflow-hidden rounded-xl shadow-none">
             <CardHeader className="border-b px-4 py-3">
@@ -373,14 +474,15 @@ function ScanContent() {
               )}
               <form onSubmit={manualSearch} className="flex gap-2">
                 <Input
+                  ref={searchInputRef}
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                   placeholder="氏名・電話番号・QRトークン"
                   aria-label="氏名・電話番号・QRトークンで検索"
-                  disabled={adding}
+                  disabled={adding || loadFailed || !canReadQuestionnaires}
                   className="min-w-0 flex-1"
                 />
-                <Button type="submit" variant="outline" disabled={adding}>
+                <Button type="submit" variant="outline" disabled={adding || loadFailed || !canReadQuestionnaires}>
                   <Search className="size-4" aria-hidden="true" />
                   検索
                 </Button>
@@ -390,6 +492,92 @@ function ScanContent() {
               </p>
             </CardContent>
           </Card>
+          {canReadQuestionnaires && (
+            <Card className="overflow-hidden rounded-xl shadow-none">
+              <CardHeader className="border-b px-4 py-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <CardTitle className="text-base">
+                    当日の健康確認待ち
+                    {canReadReservations && !loadFailed ? `（${pendingHealthChecks.length}名）` : ''}
+                  </CardTitle>
+                  {canReadReservations && !loadFailed && checkedInPendingCount > 0 && (
+                    <span className="text-xs px-2 py-0.5 rounded bg-amber-100 text-amber-900 font-medium">
+                      うち受付済み {checkedInPendingCount}名
+                    </span>
+                  )}
+                </div>
+              </CardHeader>
+              <CardContent className="p-4 space-y-3">
+                {!canReadReservations ? (
+                  <p className="text-xs text-amber-900">
+                    予約の閲覧権限がないため、当日の健康確認待ち一覧を表示できません。
+                  </p>
+                ) : loadFailed ? (
+                  <p className="text-xs text-amber-900">
+                    問診・予約データを読み込めなかったため、健康確認待ちを表示できません。再読み込みしてください。
+                  </p>
+                ) : (
+                  <>
+                    <div className="flex flex-wrap gap-1.5" role="group" aria-label="健康確認待ちの絞り込み">
+                      {([
+                        ['all', `すべて (${pendingHealthChecks.length})`],
+                        ['checkedIn', `受付済み (${checkedInPendingCount})`],
+                        ['notCheckedIn', `未受付 (${pendingHealthChecks.length - checkedInPendingCount})`],
+                      ] as const).map(([key, label]) => (
+                        <button
+                          key={key}
+                          type="button"
+                          aria-pressed={pendingHealthFilter === key}
+                          onClick={() => setPendingHealthFilter(key)}
+                          className={`text-xs px-2.5 py-1 rounded border ${
+                            pendingHealthFilter === key
+                              ? 'bg-ocean-600 text-white border-ocean-600'
+                              : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    {filteredPendingHealth.length === 0 ? (
+                      <p className="text-xs text-slate-500">該当する健康確認待ちの参加者はいません。</p>
+                    ) : (
+                      <ul className="divide-y divide-gray-100 border border-gray-200 rounded-lg bg-white">
+                        {filteredPendingHealth.map((item) => (
+                          <li key={item.questionnaireId} className="px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-semibold text-gray-800">{item.guestName}</span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded border ${
+                                    item.checkedIn
+                                      ? 'bg-amber-50 text-amber-900 border-amber-300'
+                                      : 'bg-gray-50 text-gray-600 border-gray-200'
+                                  }`}
+                                >
+                                  {item.checkedIn ? '受付済み・確認待ち' : '未受付・確認待ち'}
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700">
+                                  健康確認: {item.staffCheckStatus}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-gray-500 mt-0.5">{item.courseName}</div>
+                            </div>
+                            <Link
+                              href={`/questionnaires/${encodeURIComponent(item.questionnaireId)}?from=scan`}
+                              className="text-xs px-2 py-1 rounded border border-ocean-300 text-ocean-700 hover:bg-ocean-50 shrink-0"
+                            >
+                              問診詳細
+                            </Link>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </>
+                )}
+              </CardContent>
+            </Card>
+          )}
         </div>
 
         <div className="min-w-0 space-y-4">
@@ -414,6 +602,30 @@ function ScanContent() {
           {result && (
             <section className="space-y-4">
               {reservation?.cancellationRequestStatus === 'pending' && <CancellationRequestAlert />}
+              {(() => {
+                const ageAtDive = calculateAgeAtDive(result.birthDate, reservation?.diveDate)
+                if (ageAtDive === null || ageAtDive >= 18) return null
+                const confirmed = isGuardianConsentConfirmed(result.guardianConsentStatus)
+                return (
+                  <div
+                    role="status"
+                    className={
+                      confirmed
+                        ? 'rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-900'
+                        : 'rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900'
+                    }
+                  >
+                    <p className="font-semibold">
+                      未成年参加者（{ageAtDive}歳）— 保護者同意：{result.guardianConsentStatus || '未確認'}
+                    </p>
+                    {!confirmed && (
+                      <p className="mt-0.5 text-xs">
+                        保護者同伴または事前の同意書受領を確認してください。
+                      </p>
+                    )}
+                  </div>
+                )
+              })()}
               <QuestionnaireHealthAlerts questionnaire={result} />
               <Card className="overflow-hidden rounded-xl shadow-none">
                 <div className="border-b bg-ocean-50 px-4 py-3 text-ocean-900">
@@ -427,6 +639,15 @@ function ScanContent() {
                 <VisitHistoryLine history={visitHistory} />
                 <div className="p-4 space-y-2 text-sm">
                   <p>予約コース：{reservation?.courseName ?? '-'}</p>
+                  <p>
+                    ダイブレベル：
+                    <span className="font-medium text-slate-800">
+                      経験 {formatTotalDives(result.totalDives)}
+                    </span>
+                    {' ／ '}
+                    {formatCCardSummary(result)}
+                    {' ／ '}最終ダイブ：{formatLastDiveSummary(result)}
+                  </p>
                   <p>
                     同意：リスク {result.agreeRisk ? '✅' : '❌'} ／医療処置{' '}
                     {result.agreeMedical ? '✅' : '❌'} ／写真{' '}
@@ -470,7 +691,58 @@ function ScanContent() {
               )}
             </section>
           )}
-          {!result && candidates.length === 0 && (
+          {!result && candidates.length === 0 && fallbackGuidance && (
+            <Card className="rounded-xl border-amber-200 bg-amber-50/60 p-4 space-y-3 shadow-none">
+              <div className="space-y-1">
+                <h2 className="text-sm font-semibold text-amber-950">{fallbackGuidance.title}</h2>
+                <p className="text-xs text-amber-900">{fallbackGuidance.description}</p>
+              </div>
+              <ol className="list-decimal list-inside space-y-1 text-xs text-amber-950">
+                {fallbackGuidance.steps.map((step) => (
+                  <li key={step}>{step}</li>
+                ))}
+              </ol>
+              {fallbackGuidance.noPermissionNote && (
+                <p className="text-xs text-amber-900 bg-white/80 border border-amber-200 rounded px-2.5 py-1.5">
+                  {fallbackGuidance.noPermissionNote}
+                </p>
+              )}
+              <p className="text-xs font-medium text-amber-950 bg-white/80 border border-amber-200 rounded px-2.5 py-1.5">
+                {fallbackGuidance.holdNote}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {fallbackGuidance.showResearch && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      setQuery('')
+                      setError('')
+                      setFallbackKind('none')
+                      searchInputRef.current?.focus()
+                    }}
+                  >
+                    検索し直す
+                  </Button>
+                )}
+                {fallbackGuidance.showRetry && (
+                  <Button type="button" variant="outline" size="sm" onClick={load} disabled={adding}>
+                    <RefreshCw className="size-3.5" aria-hidden="true" />
+                    {fallbackGuidance.kind === 'load_failed' ? '再試行（更新）' : '当日問診を再取得'}
+                  </Button>
+                )}
+                {fallbackGuidance.reservationLink && (
+                  <Button asChild size="sm">
+                    <Link href={fallbackGuidance.reservationLink}>
+                      予約管理で当日予約を確認
+                    </Link>
+                  </Button>
+                )}
+              </div>
+            </Card>
+          )}
+          {!result && candidates.length === 0 && !fallbackGuidance && (
             <Card className="rounded-xl border-dashed p-6 text-center text-sm text-slate-500 shadow-none">
               受付するお客様を選択すると、問診と来店履歴を確認できます。
             </Card>

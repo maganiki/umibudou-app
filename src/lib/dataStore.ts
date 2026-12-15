@@ -8,14 +8,18 @@ import type { Customer, QuestionnaireData, QuestionnaireFormData, Reservation, R
 import * as sheets from './sheets'
 import * as local from './localStore'
 import * as postgres from './postgresStore'
-import type { CheckinVisitResult } from './visitCount'
+import type { CancelRosterVisitResult, CheckinVisitResult } from './visitCount'
 export { DataStoreError } from './dataStoreErrors'
 
 export interface PublicQuestionnaireSubmission {
   reservationId: string
   reservationToken: string
+  /** 参加者交代用の1回限り専用提出トークン（指定時は共有URL枠ではなく交代専用枠を消費・Issue #160） */
+  replacementToken?: string
   submissionId: string
   formData: QuestionnaireFormData
+  /** 一時保存から再開した提出の場合、同一トランザクションで該当下書きを無効化する（Issue #163）。 */
+  draftResumeCode?: string
 }
 
 export interface StaffQuestionnaireSubmission {
@@ -28,6 +32,7 @@ export type PublicQuestionnaireSubmissionResult = {
   status: 'saved' | 'replayed'
   questionnaire: QuestionnaireData
   requiresStaffReview: boolean
+  hasNextParticipant: boolean
 }
 
 export type QuestionnaireResolutionResult =
@@ -55,6 +60,32 @@ export type CustomerMergeResult =
   | { status: 'not_found' }
   | { status: 'already_merged' }
 
+export type QuestionnaireParticipantStatusResult =
+  | { status: 'updated'; questionnaire: QuestionnaireData }
+  | { status: 'not_found' }
+  | { status: 'conflict'; message: string }
+
+export type RosterCheckinDecision = (
+  questionnaire: QuestionnaireData | undefined,
+  reservation: Reservation | undefined,
+  existing: RosterEntry | undefined,
+) => { error: string } | { entry: RosterEntry }
+
+export type RosterCheckinResult =
+  | { error: string }
+  | { ok: true; entry: RosterEntry; alreadyExists?: true; visit: CheckinVisitResult }
+
+export type CheckinQrResult =
+  | { error: string; status: 404 | 409 | 410 }
+  | { questionnaireId: string; alreadyCheckedIn: boolean }
+
+export type CheckinQrDecision = (
+  questionnaire: QuestionnaireData | undefined,
+  reservation: Reservation | undefined,
+) => CheckinQrResult
+
+export type RosterWriteOptions = { requireConfirmedReservation?: boolean }
+
 export interface DataStore {
   getReservations(): Promise<Reservation[]>
   addReservation(data: ReservationInput): Promise<Reservation>
@@ -74,6 +105,8 @@ export interface DataStore {
   updateReservation(id: string, data: ReservationInput, expectedUpdatedAt?: string): Promise<void>
   getQuestionnaires(): Promise<QuestionnaireData[]>
   addQuestionnaire(data: Omit<QuestionnaireData, 'id'>): Promise<QuestionnaireData>
+  /** Sheets・JSON の交代票と元の交代枠を同じ書き込みで保存する。 */
+  addReplacementQuestionnaire?(sourceId: string, data: Omit<QuestionnaireData, 'id'>): Promise<QuestionnaireData>
   searchQuestionnaires(query: string): Promise<QuestionnaireData[]>
   getQuestionnaireById(id: string): Promise<QuestionnaireData | undefined>
   updateQuestionnaire(id: string, data: Partial<QuestionnaireData>): Promise<QuestionnaireData>
@@ -98,9 +131,18 @@ export interface DataStore {
     },
   ): Promise<T>
   getRoster(): Promise<RosterEntry[]>
-  addRoster(data: RosterEntry): Promise<void | RosterEntry>
-  /** 本人確認の前に受付した名簿へ、決まった顧客IDを記録する（Issue #96。来店回数＝名簿の該当顧客IDの件数） */
-  updateRoster(id: string, data: Pick<RosterEntry, 'customerId'>): Promise<void>
+  addRoster(data: RosterEntry, options?: RosterWriteOptions): Promise<void | RosterEntry>
+  /** 予約・問診の最新状態を確認し、名簿とQRの使用状態を同時に更新する（PostgreSQL）。 */
+  checkInRoster?(questionnaireId: string, decide: RosterCheckinDecision, options?: RosterWriteOptions): Promise<RosterCheckinResult>
+  /** 予約と問診の最新状態をロック内で確認し、QRだけを使用済みにする（PostgreSQL）。 */
+  consumeCheckinQr?(token: string, decide: CheckinQrDecision): Promise<CheckinQrResult>
+  /** 本人確認の前に受付した名簿へ顧客IDを記録、または海況中止状態を更新する（Issue #96 / #177） */
+  updateRoster(
+    id: string,
+    data: Partial<Pick<RosterEntry, 'customerId' | 'visitCancelled' | 'visitCancelledAt' | 'visitCancelReason'>>,
+  ): Promise<void>
+  /** 受付後の海況中止等で名簿を来店対象外にし、来店回数・最終来店日を取り消す（PostgreSQL用・Issue #177） */
+  cancelRosterVisit?(rosterId: string, reason?: string): Promise<CancelRosterVisitResult>
   /** PostgreSQL provides cross-instance transactional implementations; legacy stores use their existing flow. */
   submitPublicQuestionnaire?(input: PublicQuestionnaireSubmission): Promise<PublicQuestionnaireSubmissionResult>
   /** Staff submissions use the same atomic identity review and linking flow without guest-link expiry checks. */
@@ -114,6 +156,15 @@ export interface DataStore {
   reassignQuestionnaireCustomer?(questionnaireId: string, target: QuestionnaireReassignTarget): Promise<QuestionnaireReassignResult>
   /** 重複した顧客を1人に統合する（PostgreSQL用・Issue #106） */
   mergeCustomers?(targetCustomerId: string, sourceCustomerId: string, mergedBy: string): Promise<CustomerMergeResult>
+  /** 複数人予約の参加者交代・一部キャンセル・有効復帰を予約行ロック内で原子的に更新する（PostgreSQL用・Issue #160） */
+  updateQuestionnaireParticipantStatus?(input: {
+    questionnaireId: string
+    participantStatus: 'active' | 'cancelled' | 'replaced'
+    requirePendingSubmission?: boolean
+    participantStatusNote?: string
+    replacementToken?: string
+    replacementTokenExpiresAt?: string
+  }): Promise<QuestionnaireParticipantStatusResult>
 }
 
 export const USE_SHEETS = !!(

@@ -3,12 +3,20 @@ import { randomBytes } from 'crypto'
 import { DataStoreError, store, USE_POSTGRES } from '@/lib/dataStore'
 import type { QuestionnaireData, QuestionnaireFormData } from '@/types'
 import { nextUnusedCustomerId } from '@/lib/questionnaireUtils'
-import { findReservationByQuestionnaireToken, getQrError } from '@/lib/questionnaireToken'
+import {
+  findReplacementQuestionnaireAccess,
+  findReservationByQuestionnaireToken,
+  getQrError,
+  getQuestionnaireExpiry,
+  isReplacementQuestionnaireUrlValid,
+} from '@/lib/questionnaireToken'
 import { isQuestionnaireReservationAllowed } from '@/lib/reservationStatus'
 import {
   completedQuestionnairesForReservation,
   hasAllGuestQuestionnaires,
   hasQuestionnaireGuestSlot,
+  isActiveParticipantQuestionnaire,
+  isReservedReplacementSlot,
 } from '@/lib/questionnaireCompletion'
 import { validateSubmission } from '@/lib/questionnaireSubmission'
 import { normalizeQuestionnaireExperience } from '@/lib/questionnaireExperience'
@@ -28,7 +36,12 @@ import {
   newCustomerFromQuestionnaire,
 } from '@/lib/customerLedger'
 import { nextUpdatedAt } from '@/lib/updateVersion'
-import { MAX_COMPLETED_SUBMISSIONS, SUBMISSION_IDS_HEADER } from '@/lib/questionnaireCompletedSubmission'
+import {
+  MAX_COMPLETED_SUBMISSIONS,
+  PENDING_SUBMISSION_IDS_HEADER,
+  SUBMISSION_IDS_HEADER,
+} from '@/lib/questionnaireCompletedSubmission'
+import { deleteQuestionnaireDraft, isSheetsDraftStore } from '@/lib/questionnaireDraftStore'
 
 export const runtime = 'nodejs'
 
@@ -47,8 +60,8 @@ const SUBMISSION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a
 export const dynamic = 'force-dynamic'
 
 /** Valid submission IDs from the request header, in the order the device sent them. */
-function submissionIdsFromHeader(req: NextRequest): string[] {
-  return (req.headers.get(SUBMISSION_IDS_HEADER) ?? '')
+function submissionIdsFromHeader(req: NextRequest, header = SUBMISSION_IDS_HEADER): string[] {
+  return (req.headers.get(header) ?? '')
     .split(',')
     .slice(0, MAX_COMPLETED_SUBMISSIONS)
     .map((value) => value.trim())
@@ -68,8 +81,8 @@ function successPayload(questionnaire: QuestionnaireData) {
   }
 }
 
-function successResponse(questionnaire: QuestionnaireData): NextResponse {
-  return NextResponse.json(successPayload(questionnaire), {
+function successResponse(questionnaire: QuestionnaireData, hasNextParticipant: boolean): NextResponse {
+  return NextResponse.json({ ...successPayload(questionnaire), hasNextParticipant }, {
     headers: { 'Cache-Control': 'no-store' },
   })
 }
@@ -114,19 +127,118 @@ export async function POST(req: NextRequest) {
 export async function GET(req: NextRequest) {
   try {
     const token = req.nextUrl.searchParams.get('accessToken') || ''
-    const reservation = findReservationByQuestionnaireToken(
-      await store.getReservations(),
-      token,
-    )
+    const [reservations, questionnaires] = await Promise.all([
+      store.getReservations(),
+      store.getQuestionnaires(),
+    ])
+    const sharedReservation = findReservationByQuestionnaireToken(reservations, token)
+    const replacement = !sharedReservation
+      ? findReplacementQuestionnaireAccess(reservations, questionnaires, token)
+      : undefined
+
+    if (replacement) {
+      const { source: replacementSource, reservation: replacementReservation } = replacement
+      // 共有端末で別参加者の X-Submission-Ids が送られても誤照合しないよう、
+      // この交代枠を消費した問診IDと一致する場合のみ ownQuestionnaire を返す。
+      const usedId = replacementSource.replacementUsedByQuestionnaireId
+      const completed = completedQuestionnairesForReservation(replacementReservation, questionnaires)
+      const submissionIds = submissionIdsFromHeader(req)
+      const ownQuestionnaire = usedId
+        ? submissionIds
+            .map((submissionId) =>
+              completed.find(
+                (questionnaire) =>
+                  questionnaire.id === usedId && questionnaire.submissionId === submissionId,
+              ),
+            )
+            .find((questionnaire) => questionnaire !== undefined)
+        : undefined
+      if (ownQuestionnaire && getQrError(ownQuestionnaire)) {
+        return NextResponse.json(
+          { error: '受付QRが使用済みまたは期限切れです', submissionId: ownQuestionnaire.submissionId },
+          { status: 410, headers: { 'Cache-Control': 'no-store' } },
+        )
+      }
+      if (ownQuestionnaire) {
+        return NextResponse.json(
+          {
+            ...successPayload(ownQuestionnaire),
+            submissionId: ownQuestionnaire.submissionId,
+            submitted: true,
+            isReplacement: true,
+          },
+          { headers: { 'Cache-Control': 'no-store' } },
+        )
+      }
+      if (usedId) {
+        const pendingIds = submissionIdsFromHeader(req, PENDING_SUBMISSION_IDS_HEADER)
+        const usedQuestionnaire = questionnaires.find((q) =>
+          q.id === usedId && q.reservationId === replacementReservation.id &&
+          isActiveParticipantQuestionnaire(q),
+        )
+        if (
+          USE_POSTGRES && usedQuestionnaire?.submissionState === 'pending' && usedQuestionnaire.submissionId &&
+          (pendingIds.includes(usedQuestionnaire.submissionId) || submissionIds.includes(usedQuestionnaire.submissionId))
+        ) {
+          return NextResponse.json(
+            { error: '問診票の提出が完了していません。受付スタッフにお問い合わせください。' },
+            { status: 409, headers: { 'Cache-Control': 'no-store' } },
+          )
+        }
+        if (usedQuestionnaire?.submissionId && pendingIds.includes(usedQuestionnaire.submissionId)) {
+          if (completed.some((q) => q.id === usedQuestionnaire.id) && getQrError(usedQuestionnaire)) {
+            return NextResponse.json(
+              { error: '受付QRが使用済みまたは期限切れです' },
+              { status: 410, headers: { 'Cache-Control': 'no-store' } },
+            )
+          }
+          // 保存後に通信が切れた場合でも、個人情報は返さずに同じ送信IDの再送だけを案内する。
+          return NextResponse.json(
+            { submitted: false, isReplacement: true, resumeSubmissionId: usedQuestionnaire.submissionId },
+            { headers: { 'Cache-Control': 'no-store' } },
+          )
+        }
+        if (usedQuestionnaire?.submissionState === 'pending' &&
+          usedQuestionnaire.submissionId && submissionIds.includes(usedQuestionnaire.submissionId)) {
+          return NextResponse.json(
+            { submitted: false, isReplacement: true },
+            { headers: { 'Cache-Control': 'no-store' } },
+          )
+        }
+        return NextResponse.json(
+          { error: 'この交代用問診URLはすでに使用済みです' },
+          { status: 410, headers: { 'Cache-Control': 'no-store' } },
+        )
+      }
+      if (!isReplacementQuestionnaireUrlValid(replacementSource, replacementReservation)) {
+        return NextResponse.json(
+          { error: '交代用問診URLの有効期限が切れています' },
+          { status: 404, headers: { 'Cache-Control': 'no-store' } },
+        )
+      }
+      return NextResponse.json(
+        { submitted: false, isReplacement: true },
+        { headers: { 'Cache-Control': 'no-store' } },
+      )
+    }
+
+    const reservation = sharedReservation
     if (!reservation) {
       return NextResponse.json(
         { error: '予約URLが無効、または期限切れです' },
         { status: 404, headers: { 'Cache-Control': 'no-store' } },
       )
     }
-    const questionnaires = await store.getQuestionnaires()
-    const submitted = hasAllGuestQuestionnaires(reservation, questionnaires)
     const completed = completedQuestionnairesForReservation(reservation, questionnaires)
+    const reservedReplacementCount = questionnaires.filter(
+      (q) => q.reservationId === reservation.id && isReservedReplacementSlot(q),
+    ).length
+    const guestCount = Number.isFinite(reservation.guestCount)
+      ? Math.max(1, Math.floor(reservation.guestCount))
+      : 1
+    const submitted =
+      hasAllGuestQuestionnaires(reservation, questionnaires) ||
+      completed.length + reservedReplacementCount >= guestCount
     const ownQuestionnaire = submissionIdsFromHeader(req)
       .map((submissionId) => completed.find((questionnaire) => questionnaire.submissionId === submissionId))
       .find((questionnaire) => questionnaire !== undefined)
@@ -139,7 +251,12 @@ export async function GET(req: NextRequest) {
     }
     return NextResponse.json(
       ownQuestionnaire
-        ? { ...successPayload(ownQuestionnaire), submissionId: ownQuestionnaire.submissionId, submitted }
+        ? {
+            ...successPayload(ownQuestionnaire),
+            submissionId: ownQuestionnaire.submissionId,
+            submitted,
+            hasNextParticipant: hasQuestionnaireGuestSlot(reservation, questionnaires),
+          }
         : { submitted },
       { headers: { 'Cache-Control': 'no-store' } },
     )
@@ -171,21 +288,34 @@ async function handlePost(req: NextRequest): Promise<NextResponse> {
     }
     const reservationToken = accessToken
     const submissionId = stringValue(values.submissionId)
+    const draftResumeCode = stringValue(values.draftResumeCode)
 
-    // 実在する予約に対する提出のみ受け付ける
-    const reservations = await store.getReservations()
-    const reservation = reservations.find((r) => r.questionnaireToken === accessToken)
+    // 実在する予約に対する提出のみ受け付ける（共有問診トークンまたは1回限りの交代専用トークン）
+    const [reservations, questionnaires] = await Promise.all([
+      store.getReservations(),
+      store.getQuestionnaires(),
+    ])
+    const sharedReservation = reservations.find((r) => r.questionnaireToken === accessToken)
+    const replacementSource = !sharedReservation
+      ? questionnaires.find(
+          (q) => q.participantStatus === 'replaced' && q.replacementToken === accessToken,
+        )
+      : undefined
+    const reservation = sharedReservation ?? (
+      replacementSource
+        ? reservations.find((r) => r.id === replacementSource.reservationId)
+        : undefined
+    )
     const resolvedReservationId = reservation?.id ?? ''
+    const isReplacementSubmission = Boolean(replacementSource)
     if (
       !reservation ||
       !isQuestionnaireReservationAllowed(reservation.status) ||
-      !reservation.questionnaireToken ||
-      reservationToken !== reservation.questionnaireToken
+      (!isReplacementSubmission && (!reservation.questionnaireToken || reservationToken !== reservation.questionnaireToken))
     ) {
       return NextResponse.json({ error: '予約が見つかりません' }, { status: 404 })
     }
 
-    const questionnaires = await store.getQuestionnaires()
     if (!SUBMISSION_ID_PATTERN.test(submissionId)) {
       return NextResponse.json({ error: '送信IDが不正です。ページを再読み込みしてください' }, { status: 400 })
     }
@@ -195,9 +325,33 @@ async function handlePost(req: NextRequest): Promise<NextResponse> {
     if (priorQuestionnaire && priorQuestionnaire.reservationId !== resolvedReservationId) {
       return NextResponse.json({ error: '送信IDは別の予約で使用済みです' }, { status: 409 })
     }
+    if (isReplacementSubmission && priorQuestionnaire) {
+      if (replacementSource?.replacementUsedByQuestionnaireId !== priorQuestionnaire.id) {
+        return NextResponse.json(
+          { error: 'この送信IDは別の問診票で使用済みです' },
+          { status: 409, headers: { 'Cache-Control': 'no-store' } },
+        )
+      }
+    }
+    if (priorQuestionnaire && !isActiveParticipantQuestionnaire(priorQuestionnaire)) {
+      return NextResponse.json(
+        { error: 'この問診票は参加者交代または一部キャンセルにより無効です' },
+        { status: 410, headers: { 'Cache-Control': 'no-store' } },
+      )
+    }
     if (priorQuestionnaire?.submissionState === 'complete' && getQrError(priorQuestionnaire)) {
       return NextResponse.json(
         { error: '受付QRが使用済みまたは期限切れです' },
+        { status: 410, headers: { 'Cache-Control': 'no-store' } },
+      )
+    }
+    if (
+      isReplacementSubmission &&
+      replacementSource?.replacementUsedByQuestionnaireId &&
+      replacementSource.replacementUsedByQuestionnaireId !== priorQuestionnaire?.id
+    ) {
+      return NextResponse.json(
+        { error: 'この交代用問診URLはすでに使用済みです' },
         { status: 410, headers: { 'Cache-Control': 'no-store' } },
       )
     }
@@ -205,13 +359,17 @@ async function handlePost(req: NextRequest): Promise<NextResponse> {
     // 同じ送信IDですでに保存済みの問診票は、部分失敗からの再開として期限後も処理する。
     // 新規票は保存された期限が有効な場合だけ受け付ける。
     if (!priorQuestionnaire) {
-      const expiryValue = reservation.questionnaireTokenExpiresAt
+      const expiryValue = isReplacementSubmission
+        ? replacementSource?.replacementTokenExpiresAt
+        : reservation.questionnaireTokenExpiresAt
       const expiry = expiryValue ? new Date(expiryValue) : null
+      const reservationExpiryMs = Date.parse(getQuestionnaireExpiry(reservation.diveDate))
       if (
         !expiry ||
         !Number.isFinite(expiry.getTime()) ||
         expiry.toISOString() !== expiryValue ||
-        expiry.getTime() <= Date.now()
+        expiry.getTime() <= Date.now() ||
+        (isReplacementSubmission && (!Number.isFinite(reservationExpiryMs) || reservationExpiryMs <= Date.now()))
       ) {
         return NextResponse.json({ error: '問診票URLの有効期限が切れています' }, { status: 410 })
       }
@@ -317,9 +475,8 @@ async function handlePost(req: NextRequest): Promise<NextResponse> {
     }
 
     // Existing submission IDs are replayed, while every new submission must reserve
-    // one of the guest slots. The legacy stores are protected by the write lock and
-    // PostgreSQL repeats this check inside its reservation-row transaction.
-    if (!USE_POSTGRES && !priorQuestionnaire && !hasQuestionnaireGuestSlot(reservation, questionnaires)) {
+    // one of the guest slots. Replacement submissions consume their dedicated slot.
+    if (!USE_POSTGRES && !priorQuestionnaire && !isReplacementSubmission && !hasQuestionnaireGuestSlot(reservation, questionnaires)) {
       return NextResponse.json(
         { error: '予約人数分の問診票はすでに提出されています。予約内容をご確認ください。' },
         { status: 409, headers: { 'Cache-Control': 'no-store' } },
@@ -333,11 +490,13 @@ async function handlePost(req: NextRequest): Promise<NextResponse> {
       try {
         const result = await store.submitPublicQuestionnaire({
           reservationId: resolvedReservationId,
-          reservationToken,
+          reservationToken: isReplacementSubmission ? (reservation.questionnaireToken ?? '') : reservationToken,
+          ...(isReplacementSubmission ? { replacementToken: accessToken } : {}),
           submissionId,
           formData,
+          ...(draftResumeCode ? { draftResumeCode } : {}),
         })
-        return successResponse(result.questionnaire)
+        return successResponse(result.questionnaire, result.hasNextParticipant)
       } catch (error) {
         if (error instanceof DataStoreError) {
           if (error.code === 'reservation_not_found') {
@@ -345,6 +504,24 @@ async function handlePost(req: NextRequest): Promise<NextResponse> {
           }
           if (error.code === 'questionnaire_expired') {
             return NextResponse.json({ error: '問診票URLの有効期限が切れています' }, { status: 410 })
+          }
+          if (error.code === 'questionnaire_replay_incomplete') {
+            return NextResponse.json(
+              { error: '問診票の提出が完了していません。受付スタッフにお問い合わせください。' },
+              { status: 409, headers: { 'Cache-Control': 'no-store' } },
+            )
+          }
+          if (error.code === 'questionnaire_replay_unavailable') {
+            return NextResponse.json(
+              { error: 'この問診票の受付QRは利用できません' },
+              { status: 410, headers: { 'Cache-Control': 'no-store' } },
+            )
+          }
+          if (error.code === 'replacement_token_used') {
+            return NextResponse.json(
+              { error: 'この交代用問診URLはすでに使用済みです' },
+              { status: 410, headers: { 'Cache-Control': 'no-store' } },
+            )
           }
           if (error.code === 'submission_conflict') {
             return NextResponse.json({ error: '送信IDは別の予約で使用済みです' }, { status: 409 })
@@ -382,7 +559,7 @@ async function handlePost(req: NextRequest): Promise<NextResponse> {
           : undefined
       const needsReview = match.kind === 'review' || (match.kind === 'auto' && match.profileChanges.length > 0)
       const submittedAt = new Date().toISOString()
-      qData = await store.addQuestionnaire({
+      const data: Omit<QuestionnaireData, 'id'> = {
         ...formData,
         reservationId: resolvedReservationId,
         customerId,
@@ -403,7 +580,15 @@ async function handlePost(req: NextRequest): Promise<NextResponse> {
           : match.kind === 'auto' && needsReview
             ? profileChangeNote(match.customer.id, match.profileChanges)
             : '',
-      })
+      }
+      if (replacementSource) {
+        if (!store.addReplacementQuestionnaire) {
+          throw new Error('Datastore does not provide atomic replacement questionnaire creation')
+        }
+        qData = await store.addReplacementQuestionnaire(replacementSource.id, data)
+      } else {
+        qData = await store.addQuestionnaire(data)
+      }
     }
 
     // 本人確認待ち（顧客ID空欄）の問診は、スタッフが反映先を決めるまで台帳を変更しない。
@@ -451,8 +636,18 @@ async function handlePost(req: NextRequest): Promise<NextResponse> {
     const completed = await store.updateQuestionnaire(qData.id, {
       submissionState: 'complete',
     })
+    if (draftResumeCode && !isSheetsDraftStore()) {
+      await deleteQuestionnaireDraft(resolvedReservationId, draftResumeCode).catch(() => {
+        console.error('[POST /api/public/questionnaires] failed to delete draft after submission')
+      })
+    }
 
-    return successResponse(completed)
+    return successResponse(
+      completed,
+      !isReplacementSubmission &&
+        findReservationByQuestionnaireToken([reservation], accessToken) !== undefined &&
+        hasQuestionnaireGuestSlot(reservation, priorQuestionnaire ? questionnaires : [...questionnaires, completed]),
+    )
   } catch (err) {
     if (err instanceof StoreBusyError) {
       return NextResponse.json({ error: err.message }, { status: 503, headers: { 'Cache-Control': 'no-store' } })

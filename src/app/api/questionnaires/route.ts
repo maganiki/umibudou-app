@@ -7,8 +7,14 @@ import type { QuestionnaireData, QuestionnaireFormData, Reservation } from '@/ty
 import { saveSubmission, SubmissionValidationError, validateSubmission } from '@/lib/questionnaireSubmission'
 import { normalizeQuestionnaireExperience } from '@/lib/questionnaireExperience'
 import { StoreBusyError, withStoreWriteLock } from '@/lib/storeLock'
-import { getQrError } from '@/lib/questionnaireToken'
-import { getQuestionnairesForList } from '@/lib/listReads'
+import {
+  generateQuestionnaireToken,
+  getQrError,
+  getQuestionnaireExpiry,
+  isReservationActive,
+} from '@/lib/questionnaireToken'
+import { getQuestionnairesForList, getReservationsForList } from '@/lib/listReads'
+import { isQuestionnaireReservationAllowed } from '@/lib/reservationStatus'
 import { RateLimitedError } from '@/lib/withRetry'
 import { MSG } from '@/lib/messages'
 import { newCustomerFromQuestionnaire, staffConfirmedCustomerUpdate } from '@/lib/customerLedger'
@@ -20,6 +26,7 @@ import {
   hasQuestionnaireGuestSlot,
   isActiveParticipantQuestionnaire,
 } from '@/lib/questionnaireCompletion'
+import { GUARDIAN_CONSENT_STATUSES } from '@/lib/questionnaireValidation'
 
 export const runtime = 'nodejs'
 
@@ -125,9 +132,20 @@ export async function GET(req: NextRequest) {
 
     const query = req.nextUrl.searchParams.get('q')?.trim() ?? ''
     // 一覧（ポーリング対象）は短期キャッシュ経由で読む（Issue #68）。?fresh=1 はQR照合の事前ロード用に最新を読む
+    // ?today=1 は予約閲覧権限のない役職でも当日予約に紐づく問診だけを取得するための絞り込み（Issue #162）
     if (!query) {
       const fresh = req.nextUrl.searchParams.get('fresh') === '1'
-      return staffJson(await getQuestionnairesForList({ fresh }))
+      const todayOnly = req.nextUrl.searchParams.get('today') === '1'
+      const list = await getQuestionnairesForList({ fresh })
+      if (!todayOnly) return staffJson(list)
+      const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Tokyo' })
+      const reservations = await getReservationsForList({ fresh })
+      const todayReservationIds = new Set(
+        reservations
+          .filter((r) => r.diveDate === today && isQuestionnaireReservationAllowed(r.status))
+          .map((r) => r.id),
+      )
+      return staffJson(list.filter((q) => todayReservationIds.has(q.reservationId)))
     }
     if (query.length > 200) {
       return staffJson({ error: '検索語が長すぎます' }, { status: 400 })
@@ -271,6 +289,11 @@ export async function PATCH(req: NextRequest) {
     if (typeof body.id !== 'string') {
       return staffJson({ error: '問診IDが必要です' }, { status: 400 })
     }
+    const requirePendingSubmission = body.requirePendingSubmission === true
+    if (requirePendingSubmission &&
+        (body.participantStatus !== 'replaced' || !USE_POSTGRES || !store.updateQuestionnaireParticipantStatus)) {
+      return staffJson({ error: 'この問診票には再提出リンクを発行できません。' }, { status: 400 })
+    }
     const delta: Partial<QuestionnaireData> = {}
     if (body.doctorClearance !== undefined) {
       if (!['持参あり', 'なし', ''].includes(body.doctorClearance)) {
@@ -294,6 +317,12 @@ export async function PATCH(req: NextRequest) {
       if (!['active', 'cancelled', 'replaced'].includes(body.participantStatus)) {
         return staffJson({ error: '参加者の状態が不正です' }, { status: 400 })
       }
+      if (body.participantStatus === 'replaced' && !hasPermission(auth.session, 'reservations.write')) {
+        return staffJson(
+          { error: '参加者交代を登録する権限がありません', requiredPermission: 'reservations.write' },
+          { status: 403 },
+        )
+      }
       delta.participantStatus = body.participantStatus
       delta.participantStatusUpdatedAt = new Date().toISOString()
     }
@@ -311,12 +340,61 @@ export async function PATCH(req: NextRequest) {
       delta.checkinHoldReason = trimmed
       delta.checkinHeldAt = trimmed ? new Date().toISOString() : ''
     }
+    if (body.guardianConsentStatus !== undefined) {
+      if (
+        typeof body.guardianConsentStatus !== 'string' ||
+        !(GUARDIAN_CONSENT_STATUSES as readonly string[]).includes(body.guardianConsentStatus)
+      ) {
+        return staffJson({ error: '保護者同意の確認状態が不正です' }, { status: 400 })
+      }
+      delta.guardianConsentStatus = body.guardianConsentStatus as QuestionnaireData['guardianConsentStatus']
+    }
     try {
       if (delta.participantStatus !== undefined) {
+        if (USE_POSTGRES && store.updateQuestionnaireParticipantStatus) {
+          const replacementToken = delta.participantStatus === 'replaced'
+            ? generateQuestionnaireToken()
+            : undefined
+          const pgResult = await store.updateQuestionnaireParticipantStatus({
+            questionnaireId: body.id,
+            participantStatus: delta.participantStatus,
+            ...(requirePendingSubmission && { requirePendingSubmission: true }),
+            ...(delta.participantStatusNote !== undefined
+              ? { participantStatusNote: delta.participantStatusNote }
+              : {}),
+            ...(replacementToken ? { replacementToken } : {}),
+          })
+          if (pgResult.status === 'not_found') {
+            return staffJson({ error: '問診票が見つかりません' }, { status: 404 })
+          }
+          if (pgResult.status === 'conflict') {
+            return staffJson({ error: pgResult.message }, { status: 409 })
+          }
+          const updated = pgResult.questionnaire
+          return staffJson({
+            ok: true,
+            questionnaire: updated,
+            ...(updated.participantStatus === 'replaced' &&
+            updated.replacementToken &&
+            !updated.replacementUsedByQuestionnaireId
+              ? {
+                  replacementToken: updated.replacementToken,
+                  replacementUrl: `/questionnaire/${encodeURIComponent(updated.replacementToken)}`,
+                }
+              : {}),
+          })
+        }
+
         return await withStoreWriteLock(async () => {
           const existing = await store.getQuestionnaireById(body.id)
           if (!existing) {
             return staffJson({ error: '問診票が見つかりません' }, { status: 404 })
+          }
+          if (existing.replacementUsedByQuestionnaireId) {
+            return staffJson(
+              { error: 'すでに交代者の問診が提出済みのため状態を変更できません' },
+              { status: 409 },
+            )
           }
           if (existing.qrUsed && delta.participantStatus !== 'active') {
             return staffJson(
@@ -324,7 +402,37 @@ export async function PATCH(req: NextRequest) {
               { status: 409 },
             )
           }
-          if (delta.participantStatus === 'active' && !isActiveParticipantQuestionnaire(existing)) {
+          if (delta.participantStatus === 'replaced') {
+            if (!isActiveParticipantQuestionnaire(existing)) {
+              return staffJson(
+                { error: '有効な参加者の問診票のみ交代登録できます' },
+                { status: 409 },
+              )
+            }
+            const [reservations, roster] = await Promise.all([
+              store.getReservations(),
+              store.getRoster(),
+            ])
+            if (roster.some((entry) => entry.questionnaireId === existing.id)) {
+              return staffJson(
+                { error: 'すでに名簿へ追加済みの参加者は交代登録できません' },
+                { status: 409 },
+              )
+            }
+            const reservation = reservations.find((r) => r.id === existing.reservationId)
+            if (!reservation || !isReservationActive(reservation)) {
+              return staffJson({ error: '有効な予約が見つかりません' }, { status: 409 })
+            }
+            const replacementToken = generateQuestionnaireToken()
+            const replacementTokenExpiresAt = getQuestionnaireExpiry(reservation.diveDate)
+            delta.replacementToken = replacementToken
+            delta.replacementTokenExpiresAt = replacementTokenExpiresAt
+            delta.replacementUsedByQuestionnaireId = ''
+          } else if (delta.participantStatus === 'cancelled') {
+            delta.replacementToken = ''
+            delta.replacementTokenExpiresAt = ''
+            delta.replacementUsedByQuestionnaireId = ''
+          } else if (delta.participantStatus === 'active' && !isActiveParticipantQuestionnaire(existing)) {
             const [reservations, allQuestionnaires] = await Promise.all([
               store.getReservations(),
               store.getQuestionnaires(),
@@ -339,9 +447,24 @@ export async function PATCH(req: NextRequest) {
                 )
               }
             }
+            // 有効に戻す場合は未消費の交代専用トークンを無効化する
+            delta.replacementToken = ''
+            delta.replacementTokenExpiresAt = ''
+            delta.replacementUsedByQuestionnaireId = ''
           }
           const updated = await store.updateQuestionnaire(body.id, delta)
-          return staffJson({ ok: true, questionnaire: updated })
+          return staffJson({
+            ok: true,
+            questionnaire: updated,
+            ...(updated.participantStatus === 'replaced' &&
+            updated.replacementToken &&
+            !updated.replacementUsedByQuestionnaireId
+              ? {
+                  replacementToken: updated.replacementToken,
+                  replacementUrl: `/questionnaire/${encodeURIComponent(updated.replacementToken)}`,
+                }
+              : {}),
+          })
         })
       }
       const updated = await store.updateQuestionnaire(body.id, delta)

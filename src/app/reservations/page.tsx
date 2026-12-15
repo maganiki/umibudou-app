@@ -37,6 +37,11 @@ import { hasPendingCancellationRequest } from '@/lib/cancellationRequest'
 import QuestionnaireUrlButton from '@/components/QuestionnaireUrlButton'
 import OtaCsvImport from '@/components/OtaCsvImport'
 import { buildReservationProgress, isProgressComplete, isProgressOver } from '@/lib/reservationProgress'
+import { isValidYmdDate } from '@/lib/scanFallbackGuidance'
+import {
+  buildPendingHealthChecks,
+  groupPendingHealthChecksByReservation,
+} from '@/lib/pendingHealthChecks'
 import {
   DUPLICATE_KIND_LABELS,
   DUPLICATE_REASON_LABELS,
@@ -140,6 +145,7 @@ function ReservationsContent() {
   const [repSaving, setRepSaving] = useState(false)
   const [onlyDuplicates, setOnlyDuplicates] = useState(false)
   const [onlyFollowUpContacts, setOnlyFollowUpContacts] = useState(false)
+  const [onlyPendingHealthChecks, setOnlyPendingHealthChecks] = useState(false)
   const [expandedDuplicateId, setExpandedDuplicateId] = useState<string | null>(null)
   const [contactLogReservationId, setContactLogReservationId] = useState<string | null>(null)
   const [contactDecision, setContactDecision] = useState<ShopContactDecision>('cancel')
@@ -160,9 +166,13 @@ function ReservationsContent() {
     const params = new URLSearchParams(window.location.search)
     const initialCategory = params.get('category')
     if (initialCategory === 'cancelRequest' || initialCategory === 'progress') setCategory(initialCategory)
+    const initialDate = params.get('date')
+    if (initialDate && isValidYmdDate(initialDate)) setDateFilter(initialDate)
     if (params.get('saved') === '1') {
       setSuccessMessage('保存しました。')
-      window.history.replaceState({}, '', '/reservations')
+      params.delete('saved')
+      const next = params.toString()
+      window.history.replaceState({}, '', next ? `/reservations?${next}` : '/reservations')
     }
   }, [])
 
@@ -183,23 +193,35 @@ function ReservationsContent() {
   // 名簿を読める人は名簿で数える。まだ読めていない（読込失敗）ときは、QRを読んだだけの人を数えないよう受付を出さない
   const showCheckedIn = !canReadRoster || roster !== null
   const today = todayInJapan()
+  const pendingHealthByReservation = canReadQuestionnaires
+    ? groupPendingHealthChecksByReservation(
+        buildPendingHealthChecks({
+          reservations,
+          questionnaires,
+          roster: showCheckedIn ? roster : null,
+          targetDate: today,
+        }),
+      )
+    : new Map()
 
   function questionnaireIdFor(reservationId: string): string | undefined {
     return questionnaires.find((q) => q.reservationId === reservationId)?.id
   }
 
-  const filtered = reservations
+  const reservationsForDate = dateFilter ? reservations.filter((r) => r.diveDate === dateFilter) : reservations
+  const filtered = reservationsForDate
     .filter((r) =>
-      (!dateFilter || r.diveDate === dateFilter) &&
       reservationMatchesCategory(r, category) &&
       (!onlyDuplicates || duplicateCandidates.has(r.id)) &&
-      (!onlyFollowUpContacts || needsShopContactFollowUp(r)),
+      (!onlyFollowUpContacts || needsShopContactFollowUp(r)) &&
+      (!onlyPendingHealthChecks || pendingHealthByReservation.has(r.id)),
     )
     .sort((a, b) => a.diveDate.localeCompare(b.diveDate) ||
       TIME_SLOT_ORDER[a.timeSlot] - TIME_SLOT_ORDER[b.timeSlot] ||
       (a.time ?? '').localeCompare(b.time ?? ''))
 
-  const cancelRequestCount = reservations.filter((r) => reservationMatchesCategory(r, 'cancelRequest')).length
+  const pendingReservationCount = reservationsForDate.filter((r) => reservationMatchesCategory(r, 'progress')).length
+  const cancelRequestCount = reservationsForDate.filter((r) => reservationMatchesCategory(r, 'cancelRequest')).length
 
   async function handleSaveContactLog(reservation: Reservation) {
     setContactSaving(true)
@@ -354,7 +376,7 @@ function ReservationsContent() {
 
       <div role="group" aria-label="予約ステータスで絞り込み" className="flex flex-wrap gap-x-4 border-b border-slate-200">
         {([['all', 'すべて'], ['confirmed', '承認済み（確定）'],
-          ['progress', '進行中（受付・確認中）'], ['before', 'キャンセル／却下（確定前）'],
+          ['progress', `進行中（受付・確認中 ${pendingReservationCount}件）`], ['before', 'キャンセル／却下（確定前）'],
           ['after', '承認後キャンセル'], ['cancelRequest', `キャンセル申請（対応待ち ${cancelRequestCount}件）`]] as const).map(([value, label]) => (
           <button
             key={value}
@@ -368,7 +390,7 @@ function ReservationsContent() {
             {label}
           </button>
         ))}
-        {duplicateCandidates.size > 0 && (
+        {(duplicateCandidates.size > 0 || onlyDuplicates) && (
           <button
             type="button"
             aria-pressed={onlyDuplicates}
@@ -380,7 +402,7 @@ function ReservationsContent() {
             重複候補あり（{duplicateCandidates.size}件）
           </button>
         )}
-        {followUpContactCount > 0 && (
+        {(followUpContactCount > 0 || onlyFollowUpContacts) && (
           <button
             type="button"
             aria-pressed={onlyFollowUpContacts}
@@ -390,6 +412,18 @@ function ReservationsContent() {
               : 'border-transparent text-sky-700 hover:text-sky-900'}`}
           >
             要再連絡（{followUpContactCount}件）
+          </button>
+        )}
+        {canReadQuestionnaires && (pendingHealthByReservation.size > 0 || onlyPendingHealthChecks) && (
+          <button
+            type="button"
+            aria-pressed={onlyPendingHealthChecks}
+            onClick={() => setOnlyPendingHealthChecks((prev) => !prev)}
+            className={`border-b-2 px-1 py-2.5 text-sm focus-visible:outline-ocean-600 ${onlyPendingHealthChecks
+              ? 'border-rose-600 font-semibold text-rose-800'
+              : 'border-transparent text-rose-700 hover:text-rose-900'}`}
+          >
+            当日・健康確認待ち（{pendingHealthByReservation.size}件）
           </button>
         )}
       </div>
@@ -414,6 +448,7 @@ function ReservationsContent() {
               const contactLogs = parseShopContactLogs(r.shopContactLogs)
               const latestContact = latestShopContactLog(r)
               const followUpNeeded = needsShopContactFollowUp(r)
+              const pendingHealth = canReadQuestionnaires ? pendingHealthByReservation.get(r.id) : undefined
               return (
                 <div key={r.id} className="px-4 py-4">
                   <div className="grid min-w-0 grid-cols-[3.5rem_minmax(0,1fr)] items-start gap-3 md:grid-cols-[5rem_minmax(0,1fr)_auto]">
@@ -460,6 +495,15 @@ function ReservationsContent() {
                               {/* 受付は当日に行うので、当日と過去の予約にだけ出す */}
                               {r.diveDate <= today && showCheckedIn && (
                                 <ProgressBadge label="受付" count={p.checkedIn} guestCount={p.guestCount} />
+                              )}
+                              {pendingHealth && (
+                                <Link
+                                  href={`/questionnaires/${encodeURIComponent(pendingHealth.items[0].questionnaireId)}`}
+                                  className="text-xs px-2 py-0.5 rounded border bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100"
+                                >
+                                  健康確認待ち {pendingHealth.total}名
+                                  {showCheckedIn && pendingHealth.checkedInPending > 0 ? `（受付済 ${pendingHealth.checkedInPending}名）` : ''}
+                                </Link>
                               )}
                             </>
                           )

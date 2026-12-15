@@ -15,6 +15,7 @@ const dependencies = vi.hoisted(() => ({
   },
   lock: vi.fn(), initializeSheets: vi.fn(), importBookings: vi.fn(),
   listHandoffs: vi.fn(), enqueueHandoff: vi.fn(), dismissHandoff: vi.fn(),
+  listAssignableStaff: vi.fn(), getAssignableStaffById: vi.fn(),
 }))
 vi.mock('@/lib/dataStore', () => ({
   store: dependencies.store, USE_POSTGRES: false, DataStoreError: class extends Error {},
@@ -36,6 +37,14 @@ vi.mock('@/lib/checkinHandoffStore', () => ({
   dismissCheckinHandoff: dependencies.dismissHandoff,
   isSheetsStore: () => false,
 }))
+vi.mock('@/lib/staffAccounts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/staffAccounts')>()
+  return {
+    ...actual,
+    listAssignableStaff: dependencies.listAssignableStaff,
+    getAssignableStaffById: dependencies.getAssignableStaffById,
+  }
+})
 
 
 import * as customers from '@/app/api/customers/route'
@@ -47,6 +56,7 @@ import * as urls from '@/app/api/reservations/questionnaire-url/route'
 import * as reservations from '@/app/api/reservations/route'
 import * as reservationImport from '@/app/api/reservations/import/route'
 import * as reservationEmailRetry from '@/app/api/reservations/email-retry/route'
+import * as reservationStaff from '@/app/api/reservations/staff/route'
 import * as questionnaires from '@/app/api/questionnaires/route'
 import * as questionnaireReassign from '@/app/api/questionnaires/reassign/route'
 import * as questionnaireSummary from '@/app/api/questionnaires/summary/route'
@@ -64,11 +74,13 @@ const actions = [
   { path: '/api/customers/visit-review', method: 'POST', handler: visitReview.POST, body: {}, status: 400 },
   { path: '/api/roster', method: 'GET', handler: roster.GET, status: 200 },
   { path: '/api/roster', method: 'POST', handler: roster.POST, body: { questionnaireId: 'missing', method: '手動照合' }, status: 404 },
+  { path: '/api/roster', method: 'PATCH', handler: roster.PATCH, body: { id: 'missing', action: 'cancel_visit' }, status: 404 },
   { path: '/api/setup', method: 'POST', handler: setup.POST, body: {}, status: 200 },
   { path: '/api/reservations/questionnaire-url', method: 'POST', handler: urls.POST, body: { id: 'R-test' }, status: 200 },
   { path: '/api/reservations/questionnaire-url', method: 'DELETE', handler: urls.DELETE, body: { id: 'R-test' }, status: 200 },
   { path: '/api/reservations/import', method: 'POST', handler: reservationImport.POST, body: {}, status: 400 },
   { path: '/api/reservations/email-retry', method: 'POST', handler: reservationEmailRetry.POST, body: {}, status: 400 },
+  { path: '/api/reservations/staff', method: 'GET', handler: reservationStaff.GET, status: 200 },
   { path: '/api/reservations', method: 'GET', handler: reservations.GET, status: 200 },
   { path: '/api/reservations', method: 'POST', handler: reservations.POST, body: {}, status: 400 },
   { path: '/api/reservations', method: 'PATCH', handler: reservations.PATCH, body: {}, status: 400 },
@@ -87,6 +99,7 @@ const actions = [
 const allBusinessCalls = () => [
   ...Object.values(dependencies.store), dependencies.lock, dependencies.initializeSheets, dependencies.importBookings,
   dependencies.listHandoffs, dependencies.enqueueHandoff, dependencies.dismissHandoff,
+  dependencies.listAssignableStaff, dependencies.getAssignableStaffById,
 ]
 
 function request(action: typeof actions[number], token?: string, malformed = false, bypass = false) {
@@ -120,6 +133,8 @@ beforeEach(() => {
   dependencies.initializeSheets.mockResolvedValue({ migrated: true })
   dependencies.importBookings.mockResolvedValue({ errors: [] })
   dependencies.listHandoffs.mockResolvedValue([])
+  dependencies.listAssignableStaff.mockResolvedValue([])
+  dependencies.getAssignableStaffById.mockResolvedValue(null)
 })
 afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks() })
 
@@ -223,11 +238,14 @@ it('classifies every exported API operation so a newly added route cannot silent
     'GET /api/auth/staff', 'PATCH /api/auth/staff', 'DELETE /api/auth/staff',
     'GET /api/auth/roles', 'POST /api/auth/roles', 'PATCH /api/auth/roles', 'DELETE /api/auth/roles',
     'POST /api/public/bookings', 'GET /api/public/questionnaires', 'POST /api/public/questionnaires',
+    // 公開問診の一時保存・復元・破棄（Issue #163）。予約の問診トークンと本人保持の再開コードの両方を照合する。
+    'POST /api/public/questionnaires/draft',
     'POST /api/public/checkin-qr',
     // お客様のキャンセル申請。予約番号と推測困難な確認コードの両方で本人確認し、申請だけではキャンセルを成立させない。
     'POST /api/public/cancellation-requests',
     'GET /api/cron/sheets-outbox', 'POST /api/cron/sheets-outbox',
     'GET /api/cron/reservation-emails', 'POST /api/cron/reservation-emails',
+    'POST /api/cron/questionnaire-drafts',
   ]
   expect(exported.sort()).toEqual([...actions.map(action => `${action.method} ${action.path}`), ...nonStaff].sort())
 })
